@@ -67,7 +67,7 @@ public class StretchService {
         // Apply stretch projection: render rect (physW x renderH) → display rect (physW x physH)
         boolean ok = applyProjection(physW, physH, renderH);
         if (!ok) {
-            end();
+                        end(physW, physH);
             say("setDisplayProjection not supported on this device. Screen reset.");
             return;
         }
