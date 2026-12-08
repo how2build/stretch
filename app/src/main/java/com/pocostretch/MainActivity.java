@@ -1,6 +1,11 @@
 package com.pocostretch;
 
 import android.app.Activity;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.os.Build;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
@@ -39,7 +44,9 @@ public class MainActivity extends Activity {
     private CheckBox stretch;
     private SeekBar slider;
     private double ratio;
+    static final int NOTIF = 7;
     private int request, answered;
+    private Runnable tick;
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -92,7 +99,7 @@ public class MainActivity extends Activity {
         });
         shape.addView(slider);
         stretch = new CheckBox(this);
-        stretch.setText("Fill black bars (experimental)");
+        stretch.setText("Fill black bars (test only: touch will NOT line up)");
         stretch.setTextColor(Color.WHITE);
         stretch.setButtonTintList(ColorStateList.valueOf(ACCENT));
         stretch.setChecked(saved.getBoolean("fill", false));
@@ -113,6 +120,60 @@ public class MainActivity extends Activity {
         scroll.addView(page);
         setContentView(scroll);
         select(ratio);
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission("android.permission.POST_NOTIFICATIONS")
+                != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 2);
+        }
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        // Remove the reset notification if nothing is stretched anymore.
+        try {
+            if (!Shizuku.pingBinder() || Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) return;
+        } catch (Throwable e) { return; }
+        new Thread(() -> {
+            String out = shell("[ -f " + StretchService.PID + " ] && echo ON");
+            if (!out.contains("ON")) main.post(this::cancelNotice);
+        }).start();
+    }
+
+    private void notice(boolean test) {
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        nm.createNotificationChannel(new NotificationChannel("reset", "Reset screen",
+                NotificationManager.IMPORTANCE_HIGH));
+        PendingIntent tap = PendingIntent.getBroadcast(this, 0, new Intent(this, ResetReceiver.class),
+                PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+        Notification.Builder b = new Notification.Builder(this, "reset")
+                .setSmallIcon(android.R.drawable.ic_menu_revert)
+                .setContentTitle("Screen is stretched")
+                .setContentText("Tap to reset screen (or press Volume Down 3 times)")
+                .setContentIntent(tap)
+                .addAction(new Notification.Action.Builder(null, "Reset screen", tap).build())
+                .setOngoing(true).setAutoCancel(true);
+        if (test) b.setTimeoutAfter(15000);
+        nm.notify(NOTIF, b.build());
+    }
+
+    private void cancelNotice() {
+        getSystemService(NotificationManager.class).cancel(NOTIF);
+    }
+
+    private void stopTick() {
+        if (tick != null) main.removeCallbacks(tick);
+        tick = null;
+    }
+
+    private void countdown(int left) {
+        stopTick();
+        if (left <= 0) {
+            show("\u25CF Test over, screen is back to normal", GREEN);
+            cancelNotice();
+            return;
+        }
+        show("Test running. Auto reset in " + left + " s\nVolume Down x3 = reset now", ACCENT);
+        tick = () -> countdown(left - 1);
+        main.postDelayed(tick, 1000);
     }
 
     private void select(double value) {
@@ -210,6 +271,8 @@ public class MainActivity extends Activity {
     /** Also the reset button: ends any session and restores the screen. */
     private void connect() {
         if (!ready()) return;
+        stopTick();
+        cancelNotice();
         run("rm -f " + StretchService.PID + "\nwm size reset && echo OK\nwm size",
                 out -> {
                     boolean ok = out.startsWith("OK");
@@ -219,6 +282,10 @@ public class MainActivity extends Activity {
     }
 
     private void play(double ratio) {
+        if (stretch.isChecked()) {
+            show("Fill makes touch not line up, so it is only allowed in Test. Untick Fill to play.", RED);
+            return;
+        }
         for (String game : new String[]{"com.garena.game.codm", "com.activision.callofduty.shooter"}) {
             if (getPackageManager().getLaunchIntentForPackage(game) != null) {
                 start(ratio, game);
@@ -242,6 +309,10 @@ public class MainActivity extends Activity {
         run(cmd, out -> {
             show(out.isEmpty() ? "Helper gave no output. Tap Reset screen." : out.trim(),
                     out.contains("RESULT: Applied") ? GREEN : RED);
+            if (out.contains("RESULT: Applied")) {
+                notice(game.isEmpty());
+                if (game.isEmpty()) countdown(10);
+            }
             if (!game.isEmpty() && out.contains("RESULT: Applied")) {
                 Intent i = getPackageManager().getLaunchIntentForPackage(game);
                 if (i != null) startActivity(i);
@@ -266,7 +337,7 @@ public class MainActivity extends Activity {
     }
 
     /** Shell command through Shizuku. newProcess is private in API 13, hence reflection. */
-    private static String shell(String cmd) {
+    static String shell(String cmd) {
         try {
             Method m = Shizuku.class.getDeclaredMethod("newProcess", String[].class, String[].class, String.class);
             m.setAccessible(true);
