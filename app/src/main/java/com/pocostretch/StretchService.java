@@ -2,22 +2,41 @@ package com.pocostretch;
 
 import android.graphics.Rect;
 import android.os.IBinder;
+import android.os.Looper;
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
 import java.lang.reflect.Method;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-/** Runs inside Shizuku with shell permission. */
-public class StretchService extends IStretch.Stub {
-    private volatile int session;
+/**
+ * Helper started with app_process through Shizuku (shell permission). One run = one session.
+ * The PID file names the session that owns the screen; deleting or replacing it ends this one.
+ */
+public class StretchService {
+    static final String PID = "/data/local/tmp/pocostretch.pid";
+    static final String LOG = "/data/local/tmp/pocostretch.log";
+    private final String me = String.valueOf(android.os.Process.myPid());
 
-    @Override public synchronized String apply(double ratio, boolean stretch, String game) {
+    public static void main(String[] args) {
+        try {
+            Looper.prepareMainLooper();
+            new StretchService().run(Double.parseDouble(args[0]),
+                    Boolean.parseBoolean(args[1]), args.length > 2 ? args[2] : "");
+        } catch (Throwable e) {
+            e.printStackTrace();
+            sh("rm -f " + PID + "; wm size reset");
+            System.out.println("RESULT: Failed, screen reset: " + e);
+        }
+        System.exit(0);
+    }
+
+    private void run(double ratio, boolean stretch, String game) {
         Matcher m = Pattern.compile("Physical size: (\\d+)x(\\d+)").matcher(sh("wm size"));
-        if (!m.find()) return "Could not read screen size";
+        if (!m.find()) { say("Could not read screen size"); return; }
         int w = Integer.parseInt(m.group(1)), h = Integer.parseInt(m.group(2));
         int nh = (int) Math.round(w * ratio / 2) * 2;
-        if (nh >= h) return "Your screen is already this square or squarer";
+        if (nh >= h) { say("Your screen is already this square or squarer"); return; }
         // Fallback 1: no stretch support means normal black bars.
         String note = "";
         if (stretch) {
@@ -32,45 +51,50 @@ public class StretchService extends IStretch.Stub {
         }
         boolean fill = stretch;
 
-        int id = ++session;
-        // Fallback 2: a separate shell resets the screen if this service dies.
-        sh("setsid sh -c 'while [ -d /proc/" + android.os.Process.myPid()
-                + " ]; do sleep 2; done; wm size reset' >/dev/null 2>&1 &");
-        sh("wm size " + w + "x" + nh);
+        sh("echo " + me + " > " + PID);
+        if (!owner()) { say("Could not write " + PID + ", nothing changed"); return; }
+        // Fallback 2: a separate shell resets the screen if this helper dies.
+        sh("setsid sh -c 'while [ -d /proc/" + me + " ]; do sleep 2; done; [ \"$(cat " + PID
+                + " 2>/dev/null)\" = " + me + " ] && wm size reset' >/dev/null 2>&1 &");
+        String error = sh("wm size " + w + "x" + nh);
         // Fallback 3: undo at once if the phone did not accept the size.
         if (!sh("wm size").contains("Override size: " + w + "x" + nh)) {
-            reset();
-            return "This phone refused the size. Screen reset.";
+            end();
+            say("This phone refused the size. Screen reset.\n" + error);
+            return;
         }
-        new Thread(() -> watch(id, w, h, nh, fill, game)).start();
-        return "Applied " + w + "x" + nh + note;
+        say("Applied " + w + "x" + nh + note);
+        watch(w, h, nh, fill, game);
     }
 
-    @Override public synchronized void reset() {
-        session++;
-        sh("wm size reset");
+    private static void say(String text) {
+        System.out.println("RESULT: " + text);
+        System.out.flush();
     }
 
-    @Override public void destroy() {
-        reset();
-        System.exit(0);
+    private boolean owner() {
+        return sh("cat " + PID + " 2>/dev/null").trim().equals(me);
+    }
+
+    private void end() {
+        if (owner()) sh("rm -f " + PID + "; wm size reset");
     }
 
     /** Resets if the game never appears (30 s) or after you leave it (about 5 s). */
-    private void watch(int id, int w, int h, int nh, boolean stretch, String game) {
+    private void watch(int w, int h, int nh, boolean stretch, String game) {
         long lastSeen = System.currentTimeMillis();
         boolean seen = false;
-        while (id == session) {
+        while (owner()) {
             if (!game.isEmpty() && sh("dumpsys window | grep mCurrentFocus").contains(game)) {
                 seen = true;
                 lastSeen = System.currentTimeMillis();
                 if (stretch) stretch(w, h, nh);
             } else if (System.currentTimeMillis() - lastSeen > (game.isEmpty() ? 10000 : seen ? 5000 : 30000)) {
-                synchronized (this) { if (id == session) reset(); }
+                end();
                 return;
             }
             if (game.isEmpty() && stretch) stretch(w, h, nh);
-            try { Thread.sleep(1000); } catch (InterruptedException e) { return; }
+            try { Thread.sleep(1000); } catch (InterruptedException e) { end(); return; }
         }
     }
 
