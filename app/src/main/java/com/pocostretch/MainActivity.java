@@ -2,76 +2,207 @@ package com.pocostretch;
 
 import android.app.Activity;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.content.res.ColorStateList;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.view.Gravity;
 import android.widget.Button;
 import android.widget.CheckBox;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
+import android.widget.SeekBar;
 import android.widget.TextView;
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
 import java.lang.reflect.Method;
+import java.util.Locale;
 import java.util.function.Consumer;
 import rikka.shizuku.Shizuku;
 
 public class MainActivity extends Activity {
+    private static final int BG = 0xFF0D1120, CARD = 0xFF1A2138, ACCENT = 0xFFFF8A1F,
+            GREEN = 0xFF3DDC84, RED = 0xFFFF6B6B, GREY = 0xFF9AA3BA;
+    private static final String[] NAMES = {"16:9", "16:10", "3:2", "4:3 iPad"};
+    private static final double[] RATIOS = {16 / 9.0, 1.6, 1.5, 4 / 3.0};
+
     private final Handler main = new Handler(Looper.getMainLooper());
-    private TextView status;
+    private final Button[] presets = new Button[RATIOS.length];
+    private SharedPreferences saved;
+    private TextView status, ratioText;
     private CheckBox stretch;
-    private LinearLayout box;
+    private SeekBar slider;
+    private double ratio;
     private int request, answered;
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
-        box = new LinearLayout(this);
-        box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(48, 96, 48, 48);
-        status = new TextView(this);
-        status.setText("v0.3: start Shizuku, then tap Connect");
+        saved = getSharedPreferences("settings", MODE_PRIVATE);
+        ratio = saved.getFloat("ratio", 1.6f);
+
+        LinearLayout page = column();
+        page.setPadding(dp(18), dp(24), dp(18), dp(24));
+
+        LinearLayout header = row();
+        ImageView logo = new ImageView(this);
+        logo.setImageResource(R.drawable.ic_launcher);
+        header.addView(logo, new LinearLayout.LayoutParams(dp(56), dp(56)));
+        TextView title = text("PocoStretch", 26, Color.WHITE);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setPadding(dp(14), 0, 0, 0);
+        header.addView(title);
+        page.addView(header);
+
+        LinearLayout statusCard = card(page);
+        status = text("Start Shizuku, then tap Connect", 14, GREY);
         status.setTextIsSelectable(true);
-        box.addView(status);
-        button("Connect", this::connect);
+        statusCard.addView(status);
+        statusCard.addView(button("Connect", CARD, this::connect));
+
+        LinearLayout shape = card(page);
+        ratioText = text("", 18, Color.WHITE);
+        shape.addView(ratioText);
+        LinearLayout buttons = row();
+        for (int i = 0; i < RATIOS.length; i++) {
+            double value = RATIOS[i];
+            presets[i] = button(NAMES[i], CARD, () -> select(value));
+            presets[i].setPadding(0, 0, 0, 0);
+            presets[i].setTextSize(13);
+            buttons.addView(presets[i], new LinearLayout.LayoutParams(0, dp(48), 1));
+        }
+        shape.addView(buttons);
+        // Custom shape: 1.33 to 1.78 in steps of 0.01.
+        slider = new SeekBar(this);
+        slider.setMax(45);
+        slider.setProgressTintList(ColorStateList.valueOf(ACCENT));
+        slider.setThumbTintList(ColorStateList.valueOf(ACCENT));
+        slider.setPadding(dp(16), dp(14), dp(16), dp(14));
+        slider.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar bar, int p, boolean fromUser) {
+                if (fromUser) select((133 + p) / 100.0);
+            }
+            @Override public void onStartTrackingTouch(SeekBar bar) { }
+            @Override public void onStopTrackingTouch(SeekBar bar) { }
+        });
+        shape.addView(slider);
         stretch = new CheckBox(this);
         stretch.setText("Fill black bars (experimental)");
-        box.addView(stretch);
-        button("Test 16:10 for 10 seconds (do this first)", () -> start(1.6, ""));
-        button("16:9 + open CODM", () -> play(16 / 9.0));
-        button("16:10 + open CODM", () -> play(1.6));
-        button("4:3 iPad view + open CODM", () -> play(4 / 3.0));
-        button("Reset screen", this::connect);
-        TextView help = new TextView(this);
-        help.setText("Screen stuck? Open this app and tap Reset screen, or run: wm size reset");
-        box.addView(help);
+        stretch.setTextColor(Color.WHITE);
+        stretch.setButtonTintList(ColorStateList.valueOf(ACCENT));
+        stretch.setChecked(saved.getBoolean("fill", false));
+        stretch.setOnCheckedChangeListener((v, on) -> saved.edit().putBoolean("fill", on).apply());
+        shape.addView(stretch);
+
+        page.addView(button("PLAY CODM", ACCENT, () -> play(ratio)));
+        page.addView(button("Test for 10 seconds", CARD, () -> start(ratio, "")));
+        page.addView(button("Reset screen", CARD, this::connect));
+
+        TextView help = text("Screen stuck? Tap Reset screen, or run: wm size reset", 12, GREY);
+        help.setPadding(0, dp(12), 0, 0);
+        page.addView(help);
+
         ScrollView scroll = new ScrollView(this);
-        scroll.addView(box);
+        scroll.setBackgroundColor(BG);
+        scroll.setFitsSystemWindows(true);
+        scroll.addView(page);
         setContentView(scroll);
+        select(ratio);
     }
 
-    private void button(String text, Runnable action) {
+    private void select(double value) {
+        ratio = value;
+        saved.edit().putFloat("ratio", (float) value).apply();
+        ratioText.setText(String.format(Locale.US, "Screen shape  %.2f : 1", value));
+        slider.setProgress((int) Math.round(value * 100) - 133);
+        for (int i = 0; i < RATIOS.length; i++) {
+            boolean on = Math.abs(RATIOS[i] - value) < 0.002;
+            presets[i].setBackground(round(on ? ACCENT : 0xFF2A3354));
+        }
+    }
+
+    private int dp(int v) {
+        return Math.round(v * getResources().getDisplayMetrics().density);
+    }
+
+    private LinearLayout column() {
+        LinearLayout l = new LinearLayout(this);
+        l.setOrientation(LinearLayout.VERTICAL);
+        return l;
+    }
+
+    private LinearLayout row() {
+        LinearLayout l = new LinearLayout(this);
+        l.setGravity(Gravity.CENTER_VERTICAL);
+        return l;
+    }
+
+    private LinearLayout card(LinearLayout parent) {
+        LinearLayout c = column();
+        c.setBackground(round(CARD));
+        c.setPadding(dp(14), dp(14), dp(14), dp(14));
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        p.topMargin = dp(16);
+        parent.addView(c, p);
+        return c;
+    }
+
+    private TextView text(String s, int size, int color) {
+        TextView t = new TextView(this);
+        t.setText(s);
+        t.setTextSize(size);
+        t.setTextColor(color);
+        return t;
+    }
+
+    private GradientDrawable round(int color) {
+        GradientDrawable d = new GradientDrawable();
+        d.setColor(color);
+        d.setCornerRadius(dp(14));
+        d.setStroke(dp(1), 0xFF35406A);
+        return d;
+    }
+
+    private Button button(String label, int color, Runnable action) {
         Button b = new Button(this);
-        b.setText(text);
+        b.setText(label);
+        b.setAllCaps(false);
+        b.setTextColor(color == ACCENT ? BG : Color.WHITE);
+        b.setBackground(round(color == CARD ? 0xFF2A3354 : color));
         b.setOnClickListener(v -> action.run());
-        box.addView(b);
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(color == ACCENT ? 64 : 48));
+        p.topMargin = dp(10);
+        b.setLayoutParams(p);
+        return b;
+    }
+
+    private void show(String message, int color) {
+        status.setText(message);
+        status.setTextColor(color);
     }
 
     /** True if Shizuku can be used; otherwise says why. */
     private boolean ready() {
         try {
             if (!Shizuku.pingBinder()) {
-                status.setText("Shizuku is not running (or force stop this app and reopen it)");
+                show("Shizuku is not running (or force stop this app and reopen it)", RED);
                 return false;
             }
             if (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
                 Shizuku.requestPermission(1);
-                status.setText("Allow the request, then tap the button again");
+                show("Allow the request, then tap the button again", ACCENT);
                 return false;
             }
             return true;
         } catch (Throwable e) {
-            status.setText("Shizuku error: " + e);
+            show("Shizuku error: " + e, RED);
             return false;
         }
     }
@@ -80,8 +211,11 @@ public class MainActivity extends Activity {
     private void connect() {
         if (!ready()) return;
         run("rm -f " + StretchService.PID + "\nwm size reset && echo OK\nwm size",
-                out -> status.setText(out.startsWith("OK")
-                        ? "Ready, screen is normal\n" + out : "Failed:\n" + out));
+                out -> {
+                    boolean ok = out.startsWith("OK");
+                    show(ok ? "\u25CF Ready, screen is normal\n" + out.substring(3).trim()
+                            : "Failed:\n" + out, ok ? GREEN : RED);
+                });
     }
 
     private void play(double ratio) {
@@ -91,7 +225,7 @@ public class MainActivity extends Activity {
                 return;
             }
         }
-        status.setText("CODM not found");
+        show("CODM not found", RED);
     }
 
     /** Starts the helper detached, so it keeps running while you play. */
@@ -106,7 +240,8 @@ public class MainActivity extends Activity {
                 + "while [ $i -lt 15 ] && ! grep -q '^RESULT:' " + log + " 2>/dev/null; do sleep 1; i=$((i+1)); done\n"
                 + "cat " + log;
         run(cmd, out -> {
-            status.setText(out.isEmpty() ? "Helper gave no output. Tap Reset screen." : out);
+            show(out.isEmpty() ? "Helper gave no output. Tap Reset screen." : out.trim(),
+                    out.contains("RESULT: Applied") ? GREEN : RED);
             if (!game.isEmpty() && out.contains("RESULT: Applied")) {
                 Intent i = getPackageManager().getLaunchIntentForPackage(game);
                 if (i != null) startActivity(i);
@@ -116,9 +251,9 @@ public class MainActivity extends Activity {
 
     private void run(String cmd, Consumer<String> done) {
         int id = ++request;
-        status.setText("Working...");
+        show("Working...", ACCENT);
         main.postDelayed(() -> {
-            if (id == request && answered != id) status.setText("No answer from Shizuku after 20 s. Restart Shizuku.");
+            if (id == request && answered != id) show("No answer from Shizuku after 20 s. Restart Shizuku.", RED);
         }, 20000);
         new Thread(() -> {
             String out = shell(cmd);
