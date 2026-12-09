@@ -140,22 +140,7 @@ public class MainActivity extends Activity {
         allow = check("Allow Play with Fill  (only after Test worked)", saved.getBoolean("fillplay", false), "fillplay");
         shape.addView(allow);
 
-        // ---- phone health ----
-
-    private void refreshHealth() {
-        Intent b = registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
-        if (b == null) { healthText.setText("Could not read battery info."); return; }
-        double temp = b.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) / 10.0;
-        int level = b.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
-        boolean charging = b.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0;
-        String verdict = temp < 38 ? "Cool, good to play" : temp < 42 ? "Warm, fine for now"
-                : "Hot: the phone may slow down. Unplug, remove the case, let it cool.";
-        healthText.setText(String.format(Locale.US, "Battery %d%%  \u2022  %.1f \u00B0C  \u2022  %s\n%s",
-                level, temp, charging ? "charging" : "not charging", verdict));
-        healthText.setTextColor(temp < 38 ? GREEN : temp < 42 ? CYAN : RED);
-    }
-
-    // ---- refresh rate ----
+        // ---- refresh rate ----
         LinearLayout hzCard = card(page, "REFRESH RATE");
         hzValues = supportedRates();
         if (hzValues.length <= 1) {
@@ -194,9 +179,10 @@ public class MainActivity extends Activity {
 
         // ---- footstep sound ----
         LinearLayout eqCard = card(page, "FOOTSTEP SOUND  (experimental)");
-        eqCard.addView(text("Tries to gently boost the sound range where footsteps are and trim extra bass, "
-                + "like an equalizer. Android or HyperOS may refuse it: the status line tells you. "
-                + "Keep your volume sensible.", 13, DIM));
+        eqCard.addView(text("Boosts the sound range where footsteps are (a smooth bell around 3 kHz), trims "
+                + "rumbling bass, and lifts quiet sounds while easing loud bursts so steps stand out next "
+                + "to gunfire. A limiter stops clipping. Android or HyperOS may refuse parts of it: the "
+                + "status line tells you which. Keep your volume sensible.", 13, DIM));
         LinearLayout eqRow = row();
         eqLevel = saved.getInt("eq", 0);
         String[] eqNames = {"Off", "Light", "Balanced", "Strong"};
@@ -208,6 +194,23 @@ public class MainActivity extends Activity {
         }
         eqCard.addView(eqRow, matchWrap(10));
         pickEq(eqLevel);
+
+        // ---- crosshair ----
+        LinearLayout xhCard = card(page, "CUSTOM CROSSHAIR");
+        xhCard.addView(text("Draws your own crosshair in the middle of the screen. It is click-through, so "
+                + "it never blocks your touches. Needs the \"Display over other apps\" permission. "
+                + "Some games do not allow overlays in online matches, so check the game's rules first.", 13, DIM));
+        xhOn = check("Show crosshair while I play", saved.getBoolean("xh", false), "xh");
+        xhCard.addView(xhOn);
+        xhCard.addView(text("Shape", 13, Color.WHITE), matchWrap(6));
+        xhCard.addView(chipRow(CrosshairService.STYLE_NAMES, xhStyleButtons, "xhStyle", 3), matchWrap(6));
+        xhCard.addView(text("Size", 13, Color.WHITE), matchWrap(10));
+        xhCard.addView(chipRow(new String[]{"Small", "Medium", "Large"}, xhSizeButtons, "xhSize", 1), matchWrap(6));
+        xhCard.addView(text("Colour", 13, Color.WHITE), matchWrap(10));
+        xhCard.addView(chipRow(CrosshairService.COLOR_NAMES, xhColorButtons, "xhColor", 0), matchWrap(6));
+        xhCard.addView(text("Opacity", 13, Color.WHITE), matchWrap(10));
+        xhCard.addView(chipRow(new String[]{"50%", "75%", "100%"}, xhAlphaButtons, "xhAlpha", 2), matchWrap(6));
+        xhCard.addView(button("Preview for 5 seconds", CHIP, this::previewCrosshair));
 
         // ---- game mode ----
         LinearLayout gmCard = card(page, "GAME MODE");
@@ -303,6 +306,19 @@ public class MainActivity extends Activity {
         }).start();
     }
 
+    private void refreshHealth() {
+        Intent b = registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+        if (b == null) { healthText.setText("Could not read battery info."); return; }
+        double temp = b.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) / 10.0;
+        int level = b.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
+        boolean charging = b.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0;
+        String verdict = temp < 38 ? "Cool, good to play" : temp < 42 ? "Warm, fine for now"
+                : "Hot: the phone may slow down. Unplug, remove the case, let it cool.";
+        healthText.setText(String.format(Locale.US, "Battery %d%%  •  %.1f °C  •  %s\n%s",
+                level, temp, charging ? "charging" : "not charging", verdict));
+        healthText.setTextColor(temp < 38 ? GREEN : temp < 42 ? CYAN : RED);
+    }
+
     // ---- refresh rate ----
 
     /** Rates this screen really supports at its current size, lowest first, with 0 (= Off) in front. */
@@ -329,6 +345,66 @@ public class MainActivity extends Activity {
         StringBuilder sb = new StringBuilder();
         for (int v : values) if (v > 0) sb.append(sb.length() == 0 ? "" : ", ").append(v);
         return sb.toString();
+    }
+
+    // ---- crosshair ----
+
+    private CheckBox xhOn;
+    private final ArrayList<Button> xhStyleButtons = new ArrayList<>(), xhSizeButtons = new ArrayList<>(),
+            xhColorButtons = new ArrayList<>(), xhAlphaButtons = new ArrayList<>();
+
+    /** A row of chips that stores the picked index under `key`. */
+    private LinearLayout chipRow(String[] labels, ArrayList<Button> into, String key, int def) {
+        LinearLayout r = row();
+        int cur = saved.getInt(key, def);
+        for (int i = 0; i < labels.length; i++) {
+            int v = i;
+            Button b = chip(labels[i], () -> {
+                saved.edit().putInt(key, v).apply();
+                for (int k = 0; k < into.size(); k++) styleChip(into.get(k), k == v);
+            });
+            b.setTextSize(labels.length > 4 ? 11 : 13);
+            styleChip(b, i == cur);
+            into.add(b);
+            r.addView(b, chipParams());
+        }
+        return r;
+    }
+
+    /** How much the stretched picture widens things sideways (1 = not stretched). */
+    private float crosshairStretch() {
+        try {
+            if (!stretch.isChecked()) return 1f;
+            Display.Mode m = getDisplay().getMode();
+            double pl = Math.max(m.getPhysicalWidth(), m.getPhysicalHeight());
+            double ps = Math.min(m.getPhysicalWidth(), m.getPhysicalHeight());
+            return (float) ((pl / ps) / ratio);
+        } catch (Throwable e) {
+            return 1f;
+        }
+    }
+
+    private boolean overlayAllowed() {
+        if (android.provider.Settings.canDrawOverlays(this)) return true;
+        show("Crosshair needs \"Display over other apps\". Allow it, then come back.", RED);
+        startActivity(new Intent(android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                android.net.Uri.parse("package:" + getPackageName())));
+        return false;
+    }
+
+    private void previewCrosshair() {
+        if (!overlayAllowed()) return;
+        startService(new Intent(this, CrosshairService.class)
+                .putExtra("preview", true).putExtra("xstretch", 1f));
+    }
+
+    private void launchCrosshair() {
+        if (xhOn == null || !xhOn.isChecked()) return;
+        if (!android.provider.Settings.canDrawOverlays(this)) {
+            status.append("\nCrosshair is on but needs \"Display over other apps\" (allow it in H2B).");
+            return;
+        }
+        startService(new Intent(this, CrosshairService.class).putExtra("xstretch", crosshairStretch()));
     }
 
     private void pickEq(int value) {
@@ -657,6 +733,7 @@ public class MainActivity extends Activity {
             show(out.isEmpty() ? "Helper gave no output. Tap Reset screen." : out.trim(),
                     out.contains("RESULT: Applied") ? GREEN : RED);
             if (out.contains("RESULT: Applied")) {
+                launchCrosshair();
                 notice(game.isEmpty());
                 if (game.isEmpty()) countdown(stretch.isChecked() ? 20 : 10);
             }

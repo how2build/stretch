@@ -53,6 +53,7 @@ public class StretchService {
     private Method getRotation;
     private int gamePid = -1;
     private android.media.audiofx.Equalizer eq;
+    private android.media.audiofx.DynamicsProcessing dyn;
     private boolean hookSet = false;
 
     public static void main(String[] args) {
@@ -251,7 +252,7 @@ public class StretchService {
     private synchronized void cleanup() {
         ended = true;
         stopRelay();
-        releaseEq();
+        releaseAudio();
         if (fill && physW > 0) resetProjection();
         sh("rm -f " + PID + "; wm size reset; " + RESTORE);
         stopKeys();
@@ -265,30 +266,69 @@ public class StretchService {
      * result line says so and nothing else is affected.
      */
     private String startEq(int level) {
+        String name = level >= 3 ? "strong" : level == 2 ? "balanced" : "light";
+        boolean eqOk = false;
         try {
             eq = new android.media.audiofx.Equalizer(0, 0);   // session 0 = whole output
             short[] range = eq.getBandLevelRange();
-            // millibels: Light +3 dB, Balanced +4 dB (mids only, nothing cut), Strong +6 dB
-            int gain = level >= 3 ? 600 : level == 2 ? 400 : 300;
-            boolean shape = level != 2;                       // Balanced leaves bass and treble alone
+            // millibels at the peak: Light +3 dB, Balanced +5 dB, Strong +7 dB
+            int gain = level >= 3 ? 700 : level == 2 ? 500 : 300;
+            // Smooth bell centred on ~3 kHz (steps and scuffs), about 1.8 octaves wide, instead of
+            // hard steps between bands. The lowest bass is trimmed so rumble does not mask footsteps.
             for (short b = 0; b < eq.getNumberOfBands(); b++) {
-                int hz = eq.getCenterFreq(b) / 1000;
-                int g;
-                if (hz < 150) g = shape ? -gain / 2 : 0;
-                else if (hz < 700) g = 0;
-                else if (hz < 1800) g = gain / 3;
-                else if (hz < 6000) g = gain;
-                else if (hz < 12000) g = shape ? gain / 2 : 0;
-                else g = 0;
-                eq.setBandLevel(b, (short) Math.max(range[0], Math.min(range[1], g)));
+                double hz = Math.max(20, eq.getCenterFreq(b) / 1000.0);
+                double oct = Math.log(hz / 3000.0) / Math.log(2);
+                double g = gain * Math.exp(-(oct * oct) / (2 * 0.9 * 0.9));
+                if (hz < 150) g -= gain * 0.5;
+                if (hz > 9000) g -= gain * 0.15;               // keep hiss from rising with the boost
+                eq.setBandLevel(b, (short) Math.max(range[0], Math.min(range[1], Math.round(g))));
             }
             eq.setEnabled(true);
-            if (!eq.getEnabled()) { releaseEq(); return " | footstep EQ was refused by the phone"; }
-            return " | footstep EQ " + (level >= 3 ? "strong" : level == 2 ? "balanced" : "light");
+            eqOk = eq.getEnabled();
+            if (!eqOk) releaseEq();
         } catch (Throwable e) {
             releaseEq();
-            return " | footstep EQ unavailable (" + why(e) + ")";
         }
+        boolean dynOk = startDynamics(level);
+        if (!eqOk && !dynOk) return " | footstep sound was refused by the phone";
+        return " | footstep " + name + (eqOk ? " EQ" : "") + (dynOk ? (eqOk ? " + " : " ") + "dynamics" : "");
+    }
+
+    /**
+     * Makes quiet sounds easier to hear next to loud ones: a gentle compressor on the 1.2-7 kHz band
+     * (where footsteps live) with make-up gain, so quiet steps come up while loud bursts are eased,
+     * plus a limiter so nothing clips. A noise gate keeps silence and hiss from being lifted.
+     */
+    private boolean startDynamics(int level) {
+        try {
+            float thr = level >= 3 ? -35f : level == 2 ? -32f : -30f;       // dB: below this = lifted
+            float ratio = level >= 3 ? 2.5f : level == 2 ? 2.0f : 1.5f;
+            float makeup = level >= 3 ? 6f : level == 2 ? 4f : 3f;           // dB
+            android.media.audiofx.DynamicsProcessing.Config cfg =
+                    new android.media.audiofx.DynamicsProcessing.Config.Builder(
+                            android.media.audiofx.DynamicsProcessing.VARIANT_FAVOR_TIME_RESOLUTION,
+                            2, false, 0, true, 3, false, 0, true).build();
+            dyn = new android.media.audiofx.DynamicsProcessing(0, 0, cfg);   // session 0 = whole output
+            // band edges: <1200 Hz untouched, 1200-7000 Hz footsteps, >7000 Hz untouched
+            dyn.setMbcBandAllChannelsTo(0, new android.media.audiofx.DynamicsProcessing.MbcBand(
+                    true, 1200f, 10f, 100f, 1f, 0f, 0f, -90f, 1f, 0f, 0f));
+            dyn.setMbcBandAllChannelsTo(1, new android.media.audiofx.DynamicsProcessing.MbcBand(
+                    true, 7000f, 5f, 120f, ratio, thr, 6f, -75f, 1f, 0f, makeup));
+            dyn.setMbcBandAllChannelsTo(2, new android.media.audiofx.DynamicsProcessing.MbcBand(
+                    true, 20000f, 10f, 100f, 1f, 0f, 0f, -90f, 1f, 0f, 0f));
+            dyn.setLimiterAllChannelsTo(new android.media.audiofx.DynamicsProcessing.Limiter(
+                    true, true, 0, 1f, 60f, 10f, -2f, 0f));
+            dyn.setEnabled(true);
+            if (!dyn.getEnabled()) { releaseDyn(); return false; }
+            return true;
+        } catch (Throwable e) {
+            releaseDyn();
+            return false;
+        }
+    }
+
+    private void releaseDyn() {
+        try { if (dyn != null) { dyn.release(); dyn = null; } } catch (Throwable ignored) { }
     }
 
     /** Wi-Fi low latency and brightness boost. Old values are saved and restored on reset. */
@@ -314,6 +354,11 @@ public class StretchService {
 
     private void releaseEq() {
         try { if (eq != null) { eq.release(); eq = null; } } catch (Throwable ignored) { }
+    }
+
+    private void releaseAudio() {
+        releaseEq();
+        releaseDyn();
     }
 
     private int physicalDpi() {
