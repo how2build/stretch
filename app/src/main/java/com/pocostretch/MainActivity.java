@@ -185,7 +185,7 @@ public class MainActivity extends Activity {
                 + "status line tells you which. Keep your volume sensible.", 13, DIM));
         LinearLayout eqRow = row();
         eqLevel = saved.getInt("eq", 0);
-        String[] eqNames = {"Off", "Light", "Balanced", "Strong"};
+        String[] eqNames = {"Off", "Light", "Balanced", "Strong", "MAX"};
         for (int i = 0; i < eqNames.length; i++) {
             int v = i;
             Button b = chip(eqNames[i], () -> pickEq(v));
@@ -204,8 +204,8 @@ public class MainActivity extends Activity {
         xhCard.addView(xhOn);
         xhCard.addView(text("Shape", 13, Color.WHITE), matchWrap(6));
         xhCard.addView(chipRow(CrosshairService.STYLE_NAMES, xhStyleButtons, "xhStyle", 3), matchWrap(6));
-        xhCard.addView(text("Size", 13, Color.WHITE), matchWrap(10));
-        xhCard.addView(chipRow(new String[]{"Small", "Medium", "Large"}, xhSizeButtons, "xhSize", 1), matchWrap(6));
+        xhCard.addView(slider("Size", 8, 120, "xhSizeDp", 26, "dp"), matchWrap(10));
+        xhCard.addView(slider("Line thickness", 1, 8, "xhThick", 2, "dp"), matchWrap(4));
         xhCard.addView(text("Colour", 13, Color.WHITE), matchWrap(10));
         xhCard.addView(chipRow(CrosshairService.COLOR_NAMES, xhColorButtons, "xhColor", 0), matchWrap(6));
         xhCard.addView(text("Opacity", 13, Color.WHITE), matchWrap(10));
@@ -350,8 +350,32 @@ public class MainActivity extends Activity {
     // ---- crosshair ----
 
     private CheckBox xhOn;
-    private final ArrayList<Button> xhStyleButtons = new ArrayList<>(), xhSizeButtons = new ArrayList<>(),
+    private final ArrayList<Button> xhStyleButtons = new ArrayList<>(),
             xhColorButtons = new ArrayList<>(), xhAlphaButtons = new ArrayList<>();
+
+    /** Labelled slider (min..max) that stores its value under `key`. */
+    private LinearLayout slider(String label, int min, int max, String key, int def, String unit) {
+        LinearLayout box = column();
+        TextView t = text("", 13, Color.WHITE);
+        SeekBar bar = new SeekBar(this);
+        bar.setMax(max - min);
+        bar.setProgressTintList(ColorStateList.valueOf(CYAN));
+        bar.setThumbTintList(ColorStateList.valueOf(CYAN));
+        int cur = Math.max(min, Math.min(max, saved.getInt(key, def)));
+        bar.setProgress(cur - min);
+        t.setText(label + ":  " + cur + " " + unit);
+        bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar b, int p, boolean fromUser) {
+                t.setText(label + ":  " + (min + p) + " " + unit);
+                if (fromUser) saved.edit().putInt(key, min + p).apply();
+            }
+            @Override public void onStartTrackingTouch(SeekBar b) { }
+            @Override public void onStopTrackingTouch(SeekBar b) { }
+        });
+        box.addView(t);
+        box.addView(bar);
+        return box;
+    }
 
     /** A row of chips that stores the picked index under `key`. */
     private LinearLayout chipRow(String[] labels, ArrayList<Button> into, String key, int def) {

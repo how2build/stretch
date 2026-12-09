@@ -28,7 +28,6 @@ public class CrosshairService extends Service {
     static final String[] STYLE_NAMES = {"Dot", "Cross", "Circle", "Cross + dot"};
     static final String[] COLOR_NAMES = {"Red", "Green", "Cyan", "Yellow", "White"};
     static final int[] COLORS = {0xFFFF3B3B, 0xFF35F2A0, 0xFF00E5FF, 0xFFFFE23B, 0xFFFFFFFF};
-    static final int[] SIZES_DP = {16, 26, 40};          // overall diameter
     static final int[] OPACITY = {50, 75, 100};
 
     private final Handler main = new Handler(Looper.getMainLooper());
@@ -56,13 +55,14 @@ public class CrosshairService extends Service {
         try {
             SharedPreferences p = getSharedPreferences("settings", MODE_PRIVATE);
             int style = clamp(p.getInt("xhStyle", 3), 0, STYLE_NAMES.length - 1);
-            int size = clamp(p.getInt("xhSize", 1), 0, SIZES_DP.length - 1);
+            int sizeDp = clamp(p.getInt("xhSizeDp", 26), 8, 120);     // overall diameter
+            int thick = clamp(p.getInt("xhThick", 2), 1, 8);
             int color = COLORS[clamp(p.getInt("xhColor", 0), 0, COLORS.length - 1)];
             int alpha = OPACITY[clamp(p.getInt("xhAlpha", 2), 0, OPACITY.length - 1)];
             float d = getResources().getDisplayMetrics().density;
-            int box = Math.round(SIZES_DP[size] * d) + Math.round(8 * d);
+            int box = Math.round((sizeDp + 2 * thick + 8) * d);
 
-            view = new CrosshairView(this, style, SIZES_DP[size] * d, color, alpha, xstretch);
+            view = new CrosshairView(this, style, sizeDp * d, thick, color, alpha, xstretch);
             wm = (WindowManager) getSystemService(Context.WINDOW_SERVICE);
             WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
                     box, box,
@@ -119,7 +119,7 @@ public class CrosshairService extends Service {
         private final Paint shadow = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
 
-        CrosshairView(Context c, int style, float size, int color, int alphaPct, float xstretch) {
+        CrosshairView(Context c, int style, float size, int thick, int color, int alphaPct, float xstretch) {
             super(c);
             this.style = style;
             this.size = size;
@@ -129,11 +129,11 @@ public class CrosshairService extends Service {
             int col = (color & 0x00FFFFFF) | (a << 24);
             line.setColor(col);
             line.setStyle(Paint.Style.STROKE);
-            line.setStrokeWidth(2f * d);
+            line.setStrokeWidth(thick * d);
             line.setStrokeCap(Paint.Cap.ROUND);
             shadow.setColor((0xFF000000 & 0) | (Math.round(a * 0.7f) << 24));    // dark outline, same opacity
             shadow.setStyle(Paint.Style.STROKE);
-            shadow.setStrokeWidth(4f * d);
+            shadow.setStrokeWidth((thick + 2) * d);
             shadow.setStrokeCap(Paint.Cap.ROUND);
             fill.setColor(col);
             fill.setStyle(Paint.Style.FILL);
@@ -143,12 +143,13 @@ public class CrosshairService extends Service {
         @Override protected void onDraw(Canvas cv) {
             float cx = getWidth() / 2f, cy = getHeight() / 2f, r = size / 2f;
             float d = getResources().getDisplayMetrics().density;
+            float dot = Math.max(2f * d, line.getStrokeWidth() * 1.4f);
             cv.save();
             cv.scale(1f / xstretch, 1f, cx, cy);          // undo the horizontal stretch
             switch (style) {
                 case 0:
-                    cv.drawCircle(cx, cy, 3f * d + 1f * d, shadow);
-                    cv.drawCircle(cx, cy, 3f * d, fill);
+                    cv.drawCircle(cx, cy, dot + 1f * d, shadow);
+                    cv.drawCircle(cx, cy, dot, fill);
                     break;
                 case 2:
                     cv.drawCircle(cx, cy, r, shadow);
@@ -161,8 +162,8 @@ public class CrosshairService extends Service {
                     drawArm(cv, cx, cy - r, cx, cy - gap);
                     drawArm(cv, cx, cy + gap, cx, cy + r);
                     if (style == 3) {
-                        cv.drawCircle(cx, cy, 2.5f * d + 1f * d, shadow);
-                        cv.drawCircle(cx, cy, 2.5f * d, fill);
+                        cv.drawCircle(cx, cy, dot * 0.8f + 1f * d, shadow);
+                        cv.drawCircle(cx, cy, dot * 0.8f, fill);
                     }
                 }
             }

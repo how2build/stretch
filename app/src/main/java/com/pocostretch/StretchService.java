@@ -266,13 +266,13 @@ public class StretchService {
      * result line says so and nothing else is affected.
      */
     private String startEq(int level) {
-        String name = level >= 3 ? "strong" : level == 2 ? "balanced" : "light";
+        String name = level >= 4 ? "MAX" : level == 3 ? "strong" : level == 2 ? "balanced" : "light";
         boolean eqOk = false;
         try {
             eq = new android.media.audiofx.Equalizer(0, 0);   // session 0 = whole output
             short[] range = eq.getBandLevelRange();
-            // millibels at the peak: Light +3 dB, Balanced +5 dB, Strong +7 dB
-            int gain = level >= 3 ? 700 : level == 2 ? 500 : 300;
+            // millibels at the peak: Light +4 dB, Balanced +7 dB, Strong +10 dB, MAX +12 dB
+            int gain = level >= 4 ? 1200 : level == 3 ? 1000 : level == 2 ? 700 : 400;
             // Smooth bell centred on ~3 kHz (steps and scuffs), about 1.8 octaves wide, instead of
             // hard steps between bands. The lowest bass is trimmed so rumble does not mask footsteps.
             for (short b = 0; b < eq.getNumberOfBands(); b++) {
@@ -301,9 +301,9 @@ public class StretchService {
      */
     private boolean startDynamics(int level) {
         try {
-            float thr = level >= 3 ? -35f : level == 2 ? -32f : -30f;       // dB: below this = lifted
-            float ratio = level >= 3 ? 2.5f : level == 2 ? 2.0f : 1.5f;
-            float makeup = level >= 3 ? 6f : level == 2 ? 4f : 3f;           // dB
+            float thr = level >= 4 ? -42f : level == 3 ? -38f : level == 2 ? -34f : -30f;       // dB: below this = lifted
+            float ratio = level >= 4 ? 3.5f : level == 3 ? 3.0f : level == 2 ? 2.2f : 1.6f;
+            float makeup = level >= 4 ? 14f : level == 3 ? 10f : level == 2 ? 7f : 4f;           // dB
             android.media.audiofx.DynamicsProcessing.Config cfg =
                     new android.media.audiofx.DynamicsProcessing.Config.Builder(
                             android.media.audiofx.DynamicsProcessing.VARIANT_FAVOR_TIME_RESOLUTION,
@@ -573,6 +573,7 @@ public class StretchService {
         boolean[] ignored = new boolean[MAX];      // contacts the mistouch guard rejected
         int[] rx = new int[MAX], ry = new int[MAX], major = new int[MAX];
         int[] tid = new int[MAX], bigFrames = new int[MAX], sentX = new int[MAX], sentY = new int[MAX];
+        int[] fx = new int[MAX], fy = new int[MAX], hold = new int[MAX];   // filtered position actually sent
         long[] born = new long[MAX];
         java.util.Arrays.fill(tid, -1);
         ArrayList<Integer> order = new ArrayList<>();
@@ -628,11 +629,22 @@ public class StretchService {
                     }
                     boolean burst = ghostGuard && fresh >= 4;
 
+                    // slide guard: a finger cannot cross a third of the screen in one touch report.
+                    // Such a jump is a glitch (it would "teleport" the finger onto another button),
+                    // so it is held back for up to 2 reports; a real fast swipe still gets through.
+                    for (int s : order) {
+                        if (!act[s]) continue;
+                        boolean jump = Math.abs(rx[s] - fx[s]) > rawMaxX * 0.35
+                                || Math.abs(ry[s] - fy[s]) > rawMaxY * 0.35;
+                        if (jump && hold[s] < 2) { hold[s]++; }
+                        else { hold[s] = 0; fx[s] = rx[s]; fy[s] = ry[s]; }
+                    }
+
                     // 1) lifts first (also fingers that were replaced inside this scan)
                     for (int i = order.size() - 1; i >= 0; i--) {
                         int s = order.get(i);
                         if (!act[s] || ignored[s] || restart[s]) {
-                            emit(order, rx, ry, sentX, sentY, i, 1, downTime, logicalH);
+                            emit(order, fx, fy, sentX, sentY, i, 1, downTime, logicalH);
                             order.remove(i);
                         }
                     }
@@ -645,17 +657,18 @@ public class StretchService {
                             // starts inside and slides toward the edge keeps working
                             if (edgePx > 0 && curRot % 2 == 1 && inEdge(ry[s])) { ignored[s] = true; continue; }
                             order.add(s);
+                            fx[s] = rx[s]; fy[s] = ry[s]; hold[s] = 0;
                             born[s] = now;
                             if (order.size() == 1) downTime = now;
-                            emit(order, rx, ry, sentX, sentY, order.size() - 1, 0, downTime, logicalH);
+                            emit(order, fx, fy, sentX, sentY, order.size() - 1, 0, downTime, logicalH);
                         }
                     }
                     // 3) moves: only if some finger is not where the game last saw it
                     boolean dirty = false;
                     for (int s : order) {
-                        if (rx[s] != sentX[s] || ry[s] != sentY[s]) { dirty = true; break; }
+                        if (fx[s] != sentX[s] || fy[s] != sentY[s]) { dirty = true; break; }
                     }
-                    if (dirty) emit(order, rx, ry, sentX, sentY, 0, 2, downTime, logicalH);
+                    if (dirty) emit(order, fx, fy, sentX, sentY, 0, 2, downTime, logicalH);
 
                     for (int s = 0; s < MAX; s++) { gone[s] = false; restart[s] = false; }
                 }
