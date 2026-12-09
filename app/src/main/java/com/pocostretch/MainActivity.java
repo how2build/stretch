@@ -55,7 +55,7 @@ public class MainActivity extends Activity {
     private int[] hzValues = {0};
     private SharedPreferences saved;
     private TextView status, ratioText, pingText;
-    private CheckBox stretch, allow;
+    private CheckBox stretch, allow, gmDnd, gmAnim, gmKill;
     private SeekBar slider;
     private double ratio;
     private int hz;
@@ -147,6 +147,17 @@ public class MainActivity extends Activity {
             hzCard.addView(hzRow, matchWrap(10));
             pickHz(hz);
         }
+
+        // ---- game mode ----
+        LinearLayout gmCard = card(page, "GAME MODE");
+        gmCard.addView(text("Pick what you want while you play. Settings are put back when you leave "
+                + "the game or tap Reset.", 13, DIM));
+        gmDnd = check("Do Not Disturb  (no pop-ups or calls)", saved.getBoolean("gmDnd", true), "gmDnd");
+        gmAnim = check("Faster animations", saved.getBoolean("gmAnim", true), "gmAnim");
+        gmKill = check("Close cached background apps  (they reopen later)", saved.getBoolean("gmKill", false), "gmKill");
+        gmCard.addView(gmDnd);
+        gmCard.addView(gmAnim);
+        gmCard.addView(gmKill);
 
         // ---- ping ----
         LinearLayout pingCard = card(page, "PING CHECK");
@@ -523,9 +534,10 @@ public class MainActivity extends Activity {
         String cmd = "rm -f " + log + "\n"
                 + "CLASSPATH='" + getApplicationInfo().sourceDir + "' setsid app_process /system/bin "
                 + StretchService.class.getName() + " " + ratio + " " + stretch.isChecked()
-                + " '" + game + "' " + hz + " >" + log + " 2>&1 </dev/null &\n"
+                + " '" + game + "' " + hz + " " + gmDnd.isChecked() + " " + gmAnim.isChecked()
+                + " " + gmKill.isChecked() + " >" + log + " 2>&1 </dev/null &\n"
                 + "i=0\n"
-                + "while [ $i -lt 15 ] && ! grep -q '^RESULT:' " + log + " 2>/dev/null; do sleep 1; i=$((i+1)); done\n"
+                + "while [ $i -lt 150 ] && ! grep -q '^RESULT:' " + log + " 2>/dev/null; do sleep 0.1; i=$((i+1)); done\n"
                 + "cat " + log;
         run(cmd, out -> {
             show(out.isEmpty() ? "Helper gave no output. Tap Reset screen." : out.trim(),

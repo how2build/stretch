@@ -7,32 +7,35 @@ import android.os.SystemClock;
 import android.view.InputDevice;
 import android.view.InputEvent;
 import android.view.MotionEvent;
+import java.io.BufferedReader;
+import java.io.File;
 import java.io.FileDescriptor;
 import java.io.FileInputStream;
-import java.util.ArrayList;
-import java.io.BufferedReader;
+import java.io.FileWriter;
 import java.io.InputStreamReader;
 import java.lang.reflect.Method;
+import java.util.ArrayList;
+import java.util.Locale;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * v0.9. Args: ratio  fill(true/false)  game(package or empty)  hz(0 = leave refresh rate alone)
+ * v1.0. Args: ratio  fill(true/false)  game(package or empty)  hz(0 = leave alone)
+ *       dnd(true/false)  animations(true/false)  killBackground(true/false)
  *
- * fill=false: only "wm size". Black bars, but touch lines up (this is v0.3).
- * fill=true : wm size + SurfaceControl projection to stretch the picture.
- *             The picture fills the screen but touch does NOT line up (no-root limit),
- *             so it is only allowed as a short test.
+ * fill=false: only "wm size". Black bars, touch lines up natively.
+ * fill=true : wm size + SurfaceControl projection (stretched picture) + touch relay
+ *             (grabs the touchscreen and re-sends touches mapped to the stretched picture).
  *
- * Safety: PID file, watchdog, 10 s hard limit when game is empty (test),
- * auto reset after leaving the game, and Volume Down x3 resets immediately.
+ * Safety: PID file ownership, watchdog, hard time limit for tests, auto reset after leaving the
+ * game, Volume Down x3 panic reset, and a shutdown hook that releases the touchscreen + getevent.
  */
 public class StretchService {
     static final String PID = "/data/local/tmp/pocostretch.pid";
     static final String LOG = "/data/local/tmp/pocostretch.log";
-    static final long TEST_MS = 10000;
     static final String HZF = "/data/local/tmp/pocostretch.hz";
-    /** Shell snippet that puts the refresh-rate settings back (safe to run any time). */
+    static final long TEST_MS = 10000;
+    /** Shell snippet that puts every changed setting back (safe to run any time). */
     static final String RESTORE = "[ -f " + HZF + " ] && sh " + HZF + "; rm -f " + HZF;
 
     private final String me = String.valueOf(android.os.Process.myPid());
@@ -40,8 +43,12 @@ public class StretchService {
     private boolean ended = false;
     private boolean fill;
     private int physW, physH;
-    private Process keys;
+    private volatile Process keys;
     private IBinder token;
+    private Object wms;
+    private Method getRotation;
+    private int gamePid = -1;
+    private boolean hookSet = false;
 
     public static void main(String[] args) {
         StretchService s = new StretchService();
@@ -50,17 +57,21 @@ public class StretchService {
             s.run(Double.parseDouble(args[0]),
                     args.length > 1 && args[1].equals("true"),
                     args.length > 2 ? args[2] : "",
-                    args.length > 3 ? Integer.parseInt(args[3]) : 0);
+                    args.length > 3 ? Integer.parseInt(args[3]) : 0,
+                    args.length > 4 && args[4].equals("true"),
+                    args.length > 5 && args[5].equals("true"),
+                    args.length > 6 && args[6].equals("true"));
         } catch (Throwable e) {
             e.printStackTrace();
-            sh("rm -f " + PID + "; wm size reset; " + RESTORE);
+            if (s.owner()) s.cleanup();
             say("Failed, screen reset: " + e);
         }
         s.stopKeys();
         System.exit(0);
     }
 
-    private void run(double ratio, boolean fillOn, String game, int hz) {
+    private void run(double ratio, boolean fillOn, String game, int hz,
+                     boolean dnd, boolean anim, boolean kill) {
         fill = fillOn;
         Matcher m = Pattern.compile("Physical size: (\\d+)x(\\d+)").matcher(sh("wm size"));
         if (!m.find()) { say("Could not read screen size"); return; }
@@ -75,16 +86,17 @@ public class StretchService {
             return;
         }
 
-        sh("echo " + me + " > " + PID);
+        try (FileWriter w = new FileWriter(PID)) { w.write(me + "\n"); }
+        catch (Exception e) { say("Could not write " + PID + ", nothing changed"); return; }
         if (!owner()) { say("Could not write " + PID + ", nothing changed"); return; }
 
-        // Watchdog: resets if this helper dies for any reason
+        // Watchdog: resets if this helper dies for any reason.
         sh("setsid sh -c 'while [ -d /proc/" + me + " ]; do sleep 2; done; "
                 + "if [ \"$(cat " + PID + " 2>/dev/null)\" = " + me + " ]; then "
                 + "wm size reset; " + RESTORE + "; rm -f " + PID + "; fi' >/dev/null 2>&1 &");
 
         startKeys();
-        if (hz > 0) setRefresh(hz);
+        applyTweaks(hz, dnd, anim, kill);
         sh("wm size " + physW + "x" + logicalH);
 
         if (fill && !applyProjection(logicalH)) {
@@ -101,46 +113,98 @@ public class StretchService {
             }
         }
 
-        say("Applied " + String.format("%.2f", ratio) + ":1 "
+        say("Applied " + String.format(Locale.US, "%.2f", ratio) + ":1 "
                 + (fill ? "FILL + touch relay ON " : "with black bars ")
                 + "(" + physW + "x" + logicalH + ")"
-                + (hz > 0 ? " | " + hz + " Hz locked" : ""));
+                + (hz > 0 ? " | " + hz + " Hz locked" : "")
+                + (dnd ? " | DND" : "") + (anim ? " | fast animations" : "")
+                + (kill ? " | background closed" : ""));
         watch(logicalH, game);
     }
+
+    // ---- main loop: cheap checks only (no shell spawns in the common case) ----
 
     private void watch(int logicalH, String game) {
         long start = System.currentTimeMillis();
         long lastSeen = start;
         boolean seen = false;
+        int ticks = 0;
         while (true) {
             if (panic) { end(); return; }
-            String st = sh("cat " + PID + " 2>/dev/null").trim();
+            String st = readPid();
             if (!st.equals(me)) {
                 // Reset button was used (file gone): clean up. Another helper took over: leave it alone.
                 if (st.isEmpty()) cleanup();
                 return;
             }
             long now = System.currentTimeMillis();
+            boolean active;
             if (game.isEmpty()) {
                 if (now - start > (fill ? 20000 : TEST_MS)) { end(); return; }
-                if (fill) applyProjection(logicalH);
+                active = true;
+            } else if (gameFocused(game)) {
+                seen = true;
+                lastSeen = now;
+                active = true;
             } else {
-                boolean inGame = sh("dumpsys window | grep mCurrentFocus").contains(game);
-                if (inGame) {
-                    seen = true;
-                    lastSeen = now;
-                    if (fill) applyProjection(logicalH);
-                } else if (now - lastSeen > (seen ? 5000 : 30000)) {
-                    end();
-                    return;
-                }
+                active = false;
+                if (now - lastSeen > (seen ? 5000 : 30000)) { end(); return; }
+            }
+            if (fill && active) {
+                // Only touch SurfaceControl when the rotation changed (plus a slow keep-alive, in case
+                // the system re-applied its own projection after screen off/on).
+                ticks++;
+                int r = currentRotation();
+                if ((r >= 0 && r != curRot) || ticks % 10 == 0) applyProjection(logicalH);
             }
             try { Thread.sleep(1000); } catch (InterruptedException e) { end(); return; }
         }
     }
 
+    private static String readFile(String path) {
+        try (FileInputStream in = new FileInputStream(path)) {
+            byte[] b = new byte[256];
+            int n = in.read(b);
+            return n <= 0 ? "" : new String(b, 0, n).trim();
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private static String readPid() {
+        String v = readFile(PID);
+        return v == null ? "" : v;
+    }
+
     private boolean owner() {
-        return sh("cat " + PID + " 2>/dev/null").trim().equals(me);
+        return readPid().equals(me);
+    }
+
+    /** True/false from /proc if the cached game pid is still valid, otherwise null. */
+    private Boolean checkPid(String game) {
+        if (gamePid <= 0) return null;
+        String cmd = readFile("/proc/" + gamePid + "/cmdline");
+        String adj = readFile("/proc/" + gamePid + "/oom_score_adj");
+        if (cmd == null || adj == null || !cmd.startsWith(game)) { gamePid = -1; return null; }
+        try {
+            return Integer.parseInt(adj) <= 0;   // 0 = the app you are looking at
+        } catch (NumberFormatException e) {
+            gamePid = -1;
+            return null;
+        }
+    }
+
+    private boolean gameFocused(String game) {
+        Boolean r = checkPid(game);
+        if (r != null) return r;
+        String out = sh("pidof " + game).trim();       // only when the pid is unknown
+        if (out.isEmpty()) return false;
+        try { gamePid = Integer.parseInt(out.split("\\s+")[0]); }
+        catch (NumberFormatException e) { return false; }
+        r = checkPid(game);
+        if (r != null) return r;
+        // /proc not readable here: fall back to asking the system
+        return sh("dumpsys activity activities | grep mResumedActivity").contains(game);
     }
 
     /** Full reset, only if we still own the session. */
@@ -152,8 +216,58 @@ public class StretchService {
     private synchronized void cleanup() {
         ended = true;
         stopRelay();
-        if (fill) resetProjection();
+        if (fill && physW > 0) resetProjection();
         sh("rm -f " + PID + "; wm size reset; " + RESTORE);
+        stopKeys();
+    }
+
+    // ---- settings we change (refresh rate, game mode). Old values are saved first. ----
+
+    private String undoLine(String ns, String key) {
+        String v = sh("settings get " + ns + " " + key).trim();
+        return v.isEmpty() || v.equals("null")
+                ? "settings delete " + ns + " " + key
+                : "settings put " + ns + " " + key + " " + v;
+    }
+
+    /** Saves the original value of a setting once, even if an older session left the file behind. */
+    private void saveUndo(String ns, String key) {
+        String text = "";
+        File f = new File(HZF);
+        if (f.exists()) {
+            try (BufferedReader r = new BufferedReader(new java.io.FileReader(f))) {
+                StringBuilder sb = new StringBuilder();
+                String line;
+                while ((line = r.readLine()) != null) sb.append(line).append('\n');
+                text = sb.toString();
+            } catch (Exception ignored) { }
+        }
+        if (text.contains(ns + " " + key + "\n") || text.contains(ns + " " + key + " ")) return;
+        try (FileWriter w = new FileWriter(f, true)) { w.write(undoLine(ns, key) + "\n"); }
+        catch (Exception ignored) { }
+    }
+
+    private void applyTweaks(int hz, boolean dnd, boolean anim, boolean kill) {
+        if (hz > 0) {
+            String[] keys = {"min_refresh_rate", "peak_refresh_rate", "user_refresh_rate"};
+            for (String k : keys) saveUndo("system", k);
+            // all three use the same "NN.0" format so HyperOS/MIUI accepts the lock
+            sh("settings put system min_refresh_rate " + hz + ".0; "
+                    + "settings put system peak_refresh_rate " + hz + ".0; "
+                    + "settings put system user_refresh_rate " + hz + ".0");
+        }
+        if (anim) {
+            String[] scales = {"window_animation_scale", "transition_animation_scale", "animator_duration_scale"};
+            for (String k : scales) saveUndo("global", k);
+            sh("settings put global window_animation_scale 0.5; "
+                    + "settings put global transition_animation_scale 0.5; "
+                    + "settings put global animator_duration_scale 0.5");
+        }
+        if (dnd) {
+            saveUndo("global", "zen_mode");
+            sh("settings put global zen_mode 1");        // Do Not Disturb (priority only)
+        }
+        if (kill) sh("am kill-all");                       // closes cached background apps (cannot be undone)
     }
 
     // ---- Touch relay: grab the real touchscreen, re-send touches mapped to the stretched picture ----
@@ -161,7 +275,7 @@ public class StretchService {
     private static final int EVIOCGRAB = 0x40044590;
     private volatile boolean relayOn = false;
     private volatile int curRot = 0;
-    private FileInputStream touchIn;
+    private volatile FileInputStream touchIn;
     private FileDescriptor touchFd;
     private int rawMaxX = 1, rawMaxY = 1;
     private Object imObj;
@@ -174,23 +288,46 @@ public class StretchService {
         return c.toString();
     }
 
+    private static boolean badName(String name) {
+        if (name.contains("fingerprint") || name.contains("uinput") || name.contains("virtual")
+                || name.contains("stylus")) return true;
+        for (String t : name.split("[^a-z0-9]+")) {
+            if (t.equals("fp") || t.equals("pen") || t.equals("uhid")) return true;
+        }
+        return false;
+    }
+
+    /**
+     * Picks the main finger touchscreen: has multi-touch position + tracking id, is a direct
+     * (screen) input, and is not a pen, fingerprint sensor or virtual device. Biggest one wins.
+     */
     private String findTouch() {
         String out = sh("getevent -pl 2>&1");
-        for (int pass = 0; pass < 2; pass++) {
+        String best = null;
+        long bestArea = -1;
+        for (int pass = 0; pass < 2 && best == null; pass++) {
             for (String blk : out.split("add device ")) {
-                if (!blk.contains("ABS_MT_POSITION_X")) continue;
+                if (!blk.contains("ABS_MT_POSITION_X") || !blk.contains("ABS_MT_TRACKING_ID")) continue;
+                if (blk.contains("BTN_TOOL_PEN") || blk.contains("BTN_STYLUS")) continue;
                 if (pass == 0 && !blk.contains("INPUT_PROP_DIRECT")) continue;
+                Matcher nm = Pattern.compile("name:\\s*\"([^\"]*)\"").matcher(blk);
+                if (nm.find() && badName(nm.group(1).toLowerCase(Locale.ROOT))) continue;
                 Matcher d = Pattern.compile("(/dev/input/event\\d+)").matcher(blk);
                 Matcher x = Pattern.compile("ABS_MT_POSITION_X\\s*:.*?max (\\d+)").matcher(blk);
                 Matcher y = Pattern.compile("ABS_MT_POSITION_Y\\s*:.*?max (\\d+)").matcher(blk);
                 if (d.find() && x.find() && y.find()) {
-                    rawMaxX = Integer.parseInt(x.group(1));
-                    rawMaxY = Integer.parseInt(y.group(1));
-                    return d.group(1);
+                    int mx = Integer.parseInt(x.group(1)), my = Integer.parseInt(y.group(1));
+                    long area = (long) mx * my;
+                    if (area > bestArea) {
+                        bestArea = area;
+                        best = d.group(1);
+                        rawMaxX = mx;
+                        rawMaxY = my;
+                    }
                 }
             }
         }
-        return null;
+        return best;
     }
 
     private boolean grab() throws Exception {
@@ -213,6 +350,18 @@ public class StretchService {
     /** Returns null if the relay is running, otherwise the reason it could not start. */
     private String startRelay(int logicalH) {
         try {
+            // Right rotation from the very first touch, not after the first projection pass.
+            try { curRot = rotation(); } catch (Throwable ignored) { }
+
+            // If this process is stopped (not killed with -9), always give the touchscreen back.
+            if (!hookSet) {
+                hookSet = true;
+                Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+                    try { FileInputStream t = touchIn; if (t != null) t.close(); } catch (Throwable ignored) { }
+                    try { Process k = keys; if (k != null) k.destroyForcibly(); } catch (Throwable ignored) { }
+                }));
+            }
+
             String dev = findTouch();
             if (dev == null) return "touchscreen device not found";
 
@@ -245,7 +394,7 @@ public class StretchService {
     /** Closing the file releases the grab, so touch is always given back. */
     private void stopRelay() {
         relayOn = false;
-        try { if (touchIn != null) touchIn.close(); } catch (Throwable ignored) { }
+        try { FileInputStream t = touchIn; if (t != null) t.close(); } catch (Throwable ignored) { }
     }
 
     private void relayLoop(int logicalH) {
@@ -308,29 +457,34 @@ public class StretchService {
         }
     }
 
-    /** kind: 0 = down, 1 = up, 2 = move. idx = index of the finger that changed. */
+    /**
+     * Raw touch -> natural (portrait) pixels -> rotated landscape/portrait screen -> "logical"
+     * coordinates, which is what the game thinks the screen is. Uses (size - 1) everywhere so the
+     * first and last pixel map exactly and nothing drifts at the edges.
+     * kind: 0 = down, 1 = up, 2 = move. idx = index of the finger that changed.
+     */
     private void sendTouch(ArrayList<Integer> order, int[] rx, int[] ry, int idx, int kind,
                            long downTime, int logicalH) throws Exception {
         int n = order.size();
         MotionEvent.PointerProperties[] pp = new MotionEvent.PointerProperties[n];
         MotionEvent.PointerCoords[] pc = new MotionEvent.PointerCoords[n];
         int rot = curRot;
-        double k = (double) logicalH / physH;
+        double maxX = physW - 1, maxY = physH - 1;           // natural screen pixel range
+        double k = (logicalH - 1) / maxY;                     // stretched long side -> logical
         for (int i = 0; i < n; i++) {
             int s = order.get(i);
             pp[i] = new MotionEvent.PointerProperties();
             pp[i].id = s;
             pp[i].toolType = MotionEvent.TOOL_TYPE_FINGER;
-            // raw touch -> natural (portrait) screen pixels
-            double px = rx[s] * (double) physW / Math.max(1, rawMaxX);
-            double py = ry[s] * (double) physH / Math.max(1, rawMaxY);
-            // -> logical (what the game thinks the screen is), per rotation
+            double nx = Math.max(0, Math.min(1, rx[s] / (double) Math.max(1, rawMaxX)));
+            double ny = Math.max(0, Math.min(1, ry[s] / (double) Math.max(1, rawMaxY)));
+            double px = nx * maxX, py = ny * maxY;
             double lx, ly;
             switch (rot) {
-                case 1:  lx = py * k;           ly = physW - px;        break;
-                case 2:  lx = physW - px;       ly = (physH - py) * k;  break;
-                case 3:  lx = (physH - py) * k; ly = px;                break;
-                default: lx = px;               ly = py * k;
+                case 1:  lx = py * k;            ly = maxX - px;       break;   // landscape, top at left
+                case 2:  lx = maxX - px;         ly = (maxY - py) * k; break;   // upside-down portrait
+                case 3:  lx = (maxY - py) * k;   ly = px;              break;   // landscape, top at right
+                default: lx = px;                ly = py * k;                   // portrait
             }
             pc[i] = new MotionEvent.PointerCoords();
             pc[i].x = (float) lx;
@@ -353,29 +507,11 @@ public class StretchService {
 
     // ---- Volume Down x3 = reset now (works even when touch is broken) ----
 
-    /** Locks the refresh rate. The old values are saved first so they can be put back. */
-    private void setRefresh(int hz) {
-        String[] keys = {"min_refresh_rate", "peak_refresh_rate", "user_refresh_rate"};
-        if (!new java.io.File(HZF).exists()) {
-            StringBuilder undo = new StringBuilder();
-            for (String k : keys) {
-                String v = sh("settings get system " + k).trim();
-                undo.append(v.isEmpty() || v.equals("null")
-                        ? "settings delete system " + k
-                        : "settings put system " + k + " " + v).append("\n");
-            }
-            try (java.io.FileWriter w = new java.io.FileWriter(HZF)) { w.write(undo.toString()); }
-            catch (Exception e) { return; }
-        }
-        sh("settings put system min_refresh_rate " + hz + ".0; "
-                + "settings put system peak_refresh_rate " + hz + ".0; "
-                + "settings put system user_refresh_rate " + hz);
-    }
-
     private void startKeys() {
         Thread t = new Thread(() -> {
             try {
-                keys = new ProcessBuilder("sh", "-c", "getevent -l 2>&1")
+                // exec: getevent replaces the shell, so destroying the process really kills it
+                keys = new ProcessBuilder("sh", "-c", "exec getevent -l 2>&1")
                         .redirectErrorStream(true).start();
                 BufferedReader r = new BufferedReader(new InputStreamReader(keys.getInputStream()));
                 long[] times = new long[3];
@@ -400,17 +536,24 @@ public class StretchService {
     }
 
     private void stopKeys() {
-        try { if (keys != null) keys.destroy(); } catch (Throwable ignored) { }
+        try { Process k = keys; if (k != null) k.destroyForcibly(); } catch (Throwable ignored) { }
     }
 
     // ---- SurfaceControl projection (fill mode only) ----
 
     private int rotation() throws Exception {
-        Class<?> sm = Class.forName("android.os.ServiceManager");
-        IBinder wb = (IBinder) sm.getMethod("getService", String.class).invoke(null, "window");
-        Object wms = Class.forName("android.view.IWindowManager$Stub")
-                .getMethod("asInterface", IBinder.class).invoke(null, wb);
-        return (int) wms.getClass().getMethod("getDefaultDisplayRotation").invoke(wms);
+        if (wms == null) {
+            Class<?> sm = Class.forName("android.os.ServiceManager");
+            IBinder wb = (IBinder) sm.getMethod("getService", String.class).invoke(null, "window");
+            wms = Class.forName("android.view.IWindowManager$Stub")
+                    .getMethod("asInterface", IBinder.class).invoke(null, wb);
+            getRotation = wms.getClass().getMethod("getDefaultDisplayRotation");
+        }
+        return (int) getRotation.invoke(wms);
+    }
+
+    private int currentRotation() {
+        try { return rotation(); } catch (Throwable e) { return -1; }
     }
 
     private synchronized boolean applyProjection(int logicalH) {
