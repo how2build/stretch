@@ -55,10 +55,15 @@ public class MainActivity extends Activity {
     private int[] hzValues = {0};
     private SharedPreferences saved;
     private TextView status, ratioText, pingText;
-    private CheckBox stretch, allow, gmDnd, gmAnim, gmKill;
+    private CheckBox stretch, allow, gmDnd, gmAnim, gmKill, palm, ghost;
     private SeekBar slider;
     private double ratio;
-    private int hz;
+    private int hz, edgeMm;
+    private float sharp = 1.0f;
+    private final ArrayList<Button> sharpButtons = new ArrayList<>();
+    private static final float[] SCALES = {1.0f, 1.25f, 1.5f};
+    private final ArrayList<Button> edgeButtons = new ArrayList<>();
+    private static final int[] EDGES = {0, 3, 5};
     private int request, answered;
     private Runnable tick;
 
@@ -148,6 +153,21 @@ public class MainActivity extends Activity {
             pickHz(hz);
         }
 
+        // ---- sharpness ----
+        LinearLayout shCard = card(page, "PICTURE SHARPNESS");
+        shCard.addView(text("Stretching blurs the picture a little. This makes the game draw extra pixels "
+                + "and shrink them back, so it looks sharper. It costs FPS and makes the phone warmer, "
+                + "so try 1.25x first.", 13, DIM));
+        LinearLayout shRow = row();
+        sharp = saved.getFloat("sharp", 1.0f);
+        for (float v : SCALES) {
+            Button b = chip(v == 1.0f ? "Normal" : v + "x", () -> pickSharp(v));
+            sharpButtons.add(b);
+            shRow.addView(b, chipParams());
+        }
+        shCard.addView(shRow, matchWrap(10));
+        pickSharp(sharp);
+
         // ---- game mode ----
         LinearLayout gmCard = card(page, "GAME MODE");
         gmCard.addView(text("Pick what you want while you play. Settings are put back when you leave "
@@ -158,6 +178,29 @@ public class MainActivity extends Activity {
         gmCard.addView(gmDnd);
         gmCard.addView(gmAnim);
         gmCard.addView(gmKill);
+
+        // ---- mistouch guard ----
+        LinearLayout mtCard = card(page, "MISTOUCH + GHOST GUARD");
+        mtCard.addView(text("Only works with Fill ON (it needs the touch relay). It ignores accidental "
+                + "touches from your palm or grip. Start small and test: a guard that is too strong "
+                + "can block real taps near the edges.", 13, DIM));
+        mtCard.addView(text("Edge guard: ignores new touches that land this close to the left/right ends "
+                + "(a finger already down is never cut off)", 13, Color.WHITE), matchWrap(10));
+        LinearLayout edgeRow = row();
+        edgeMm = saved.getInt("edgeMm", 0);
+        for (int v : EDGES) {
+            Button b = chip(v == 0 ? "Off" : v + " mm", () -> pickEdge(v));
+            edgeButtons.add(b);
+            edgeRow.addView(b, chipParams());
+        }
+        mtCard.addView(edgeRow, matchWrap(8));
+        pickEdge(edgeMm);
+        palm = check("Palm guard  (ignores contacts much bigger than a fingertip)",
+                saved.getBoolean("palm", false), "palm");
+        mtCard.addView(palm);
+        ghost = check("Ghost guard  (ignores 3+ touches at the same instant, and more than 6 fingers)",
+                saved.getBoolean("ghost", false), "ghost");
+        mtCard.addView(ghost);
 
         // ---- ping ----
         LinearLayout pingCard = card(page, "PING CHECK");
@@ -239,6 +282,18 @@ public class MainActivity extends Activity {
         StringBuilder sb = new StringBuilder();
         for (int v : values) if (v > 0) sb.append(sb.length() == 0 ? "" : ", ").append(v);
         return sb.toString();
+    }
+
+    private void pickSharp(float value) {
+        sharp = value;
+        saved.edit().putFloat("sharp", value).apply();
+        for (int i = 0; i < sharpButtons.size(); i++) styleChip(sharpButtons.get(i), SCALES[i] == value);
+    }
+
+    private void pickEdge(int value) {
+        edgeMm = value;
+        saved.edit().putInt("edgeMm", value).apply();
+        for (int i = 0; i < edgeButtons.size(); i++) styleChip(edgeButtons.get(i), EDGES[i] == value);
     }
 
     private void pickHz(int value) {
@@ -535,7 +590,7 @@ public class MainActivity extends Activity {
                 + "CLASSPATH='" + getApplicationInfo().sourceDir + "' setsid app_process /system/bin "
                 + StretchService.class.getName() + " " + ratio + " " + stretch.isChecked()
                 + " '" + game + "' " + hz + " " + gmDnd.isChecked() + " " + gmAnim.isChecked()
-                + " " + gmKill.isChecked() + " >" + log + " 2>&1 </dev/null &\n"
+                + " " + gmKill.isChecked() + " " + edgeMm + " " + palm.isChecked() + " " + ghost.isChecked() + " " + sharp + " >" + log + " 2>&1 </dev/null &\n"
                 + "i=0\n"
                 + "while [ $i -lt 150 ] && ! grep -q '^RESULT:' " + log + " 2>/dev/null; do sleep 0.1; i=$((i+1)); done\n"
                 + "cat " + log;

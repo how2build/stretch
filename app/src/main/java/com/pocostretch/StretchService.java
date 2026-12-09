@@ -22,6 +22,8 @@ import java.util.regex.Pattern;
 /**
  * v1.0. Args: ratio  fill(true/false)  game(package or empty)  hz(0 = leave alone)
  *       dnd(true/false)  animations(true/false)  killBackground(true/false)
+ *       edgeMm(0 = off)  palmGuard(true/false)  ghostGuard(true/false)  (mistouch guard, only with fill=true)
+ *       sharp(1.0-2.0: renders extra pixels for a sharper picture, costs FPS)
  *
  * fill=false: only "wm size". Black bars, touch lines up natively.
  * fill=true : wm size + SurfaceControl projection (stretched picture) + touch relay
@@ -42,7 +44,7 @@ public class StretchService {
     private volatile boolean panic = false;
     private boolean ended = false;
     private boolean fill;
-    private int physW, physH;
+    private int physW, physH, logS;   // logS = logical short side (physW times the sharpness scale)
     private volatile Process keys;
     private IBinder token;
     private Object wms;
@@ -60,7 +62,11 @@ public class StretchService {
                     args.length > 3 ? Integer.parseInt(args[3]) : 0,
                     args.length > 4 && args[4].equals("true"),
                     args.length > 5 && args[5].equals("true"),
-                    args.length > 6 && args[6].equals("true"));
+                    args.length > 6 && args[6].equals("true"),
+                    args.length > 7 ? Integer.parseInt(args[7]) : 0,
+                    args.length > 8 && args[8].equals("true"),
+                    args.length > 9 && args[9].equals("true"),
+                    args.length > 10 ? Double.parseDouble(args[10]) : 1.0);
         } catch (Throwable e) {
             e.printStackTrace();
             if (s.owner()) s.cleanup();
@@ -71,7 +77,10 @@ public class StretchService {
     }
 
     private void run(double ratio, boolean fillOn, String game, int hz,
-                     boolean dnd, boolean anim, boolean kill) {
+                     boolean dnd, boolean anim, boolean kill, int edgeMm, boolean palm,
+                     boolean ghost, double scale) {
+        palmGuard = palm;
+        ghostGuard = ghost;
         fill = fillOn;
         Matcher m = Pattern.compile("Physical size: (\\d+)x(\\d+)").matcher(sh("wm size"));
         if (!m.find()) { say("Could not read screen size"); return; }
@@ -91,21 +100,33 @@ public class StretchService {
         if (!owner()) { say("Could not write " + PID + ", nothing changed"); return; }
 
         // Watchdog: resets if this helper dies for any reason.
+        double sc = scale < 1.0 ? 1.0 : Math.min(scale, 2.0);
+        logS = (int) Math.round(physW * sc / 2) * 2;
+        int logL = (int) Math.round(logicalH * sc / 2) * 2;
+
         sh("setsid sh -c 'while [ -d /proc/" + me + " ]; do sleep 2; done; "
                 + "if [ \"$(cat " + PID + " 2>/dev/null)\" = " + me + " ]; then "
                 + "wm size reset; " + RESTORE + "; rm -f " + PID + "; fi' >/dev/null 2>&1 &");
 
         startKeys();
         applyTweaks(hz, dnd, anim, kill);
-        sh("wm size " + physW + "x" + logicalH);
+        sh("wm size " + logS + "x" + logL);
+        if (sc > 1.001) {
+            // keep the UI the same size: more pixels, proportionally more density
+            sh("wm density " + Math.round(physicalDpi() * sc));
+            addUndoRaw("wm density reset");
+        }
 
-        if (fill && !applyProjection(logicalH)) {
+        if (fill && !applyProjection(logL)) {
             end();
             say("Fill is not supported on this phone. Screen reset.");
             return;
         }
         if (fill) {
-            String err = startRelay(logicalH);
+            if (edgeMm > 0) {
+                edgePx = Math.round(edgeMm * physicalDpi() / 25.4f);
+            }
+            String err = startRelay(logL);
             if (err != null) {
                 end();
                 say("Touch relay failed: " + err + ". Screen reset.");
@@ -115,11 +136,14 @@ public class StretchService {
 
         say("Applied " + String.format(Locale.US, "%.2f", ratio) + ":1 "
                 + (fill ? "FILL + touch relay ON " : "with black bars ")
-                + "(" + physW + "x" + logicalH + ")"
+                + "(" + logS + "x" + logL + ")" + (sc > 1.001 ? " | sharp " + sc + "x" : "")
                 + (hz > 0 ? " | " + hz + " Hz locked" : "")
                 + (dnd ? " | DND" : "") + (anim ? " | fast animations" : "")
-                + (kill ? " | background closed" : ""));
-        watch(logicalH, game);
+                + (kill ? " | background closed" : "")
+                + (fill && edgeMm > 0 ? " | edge guard " + edgeMm + " mm" : "")
+                + (fill && palmGuard && rawMaxMajor > 0 ? " | palm guard" : "")
+                + (fill && ghostGuard ? " | ghost guard" : ""));
+        watch(logL, game);
     }
 
     // ---- main loop: cheap checks only (no shell spawns in the common case) ----
@@ -223,6 +247,25 @@ public class StretchService {
 
     // ---- settings we change (refresh rate, game mode). Old values are saved first. ----
 
+    private int physicalDpi() {
+        Matcher dm = Pattern.compile("Physical density: (\\d+)").matcher(sh("wm density"));
+        return dm.find() ? Integer.parseInt(dm.group(1)) : 400;
+    }
+
+    /** Adds a raw restore command (once) to the same file the reset scripts run. */
+    private void addUndoRaw(String line) {
+        File f = new File(HZF);
+        try {
+            if (f.exists()) {
+                try (BufferedReader r = new BufferedReader(new java.io.FileReader(f))) {
+                    String l;
+                    while ((l = r.readLine()) != null) if (l.equals(line)) return;
+                }
+            }
+            try (FileWriter w = new FileWriter(f, true)) { w.write(line + "\n"); }
+        } catch (Exception ignored) { }
+    }
+
     private String undoLine(String ns, String key) {
         String v = sh("settings get " + ns + " " + key).trim();
         return v.isEmpty() || v.equals("null")
@@ -277,7 +320,10 @@ public class StretchService {
     private volatile int curRot = 0;
     private volatile FileInputStream touchIn;
     private FileDescriptor touchFd;
-    private int rawMaxX = 1, rawMaxY = 1;
+    private int rawMaxX = 1, rawMaxY = 1, rawMaxMajor = 0;
+    private int edgePx = 0;              // 0 = edge guard off
+    private boolean palmGuard = false;
+    private boolean ghostGuard = false;
     private Object imObj;
     private Method imInject;
     private boolean inject3;
@@ -315,6 +361,7 @@ public class StretchService {
                 Matcher d = Pattern.compile("(/dev/input/event\\d+)").matcher(blk);
                 Matcher x = Pattern.compile("ABS_MT_POSITION_X\\s*:.*?max (\\d+)").matcher(blk);
                 Matcher y = Pattern.compile("ABS_MT_POSITION_Y\\s*:.*?max (\\d+)").matcher(blk);
+                Matcher mj = Pattern.compile("ABS_MT_TOUCH_MAJOR\\s*:.*?max (\\d+)").matcher(blk);
                 if (d.find() && x.find() && y.find()) {
                     int mx = Integer.parseInt(x.group(1)), my = Integer.parseInt(y.group(1));
                     long area = (long) mx * my;
@@ -323,6 +370,7 @@ public class StretchService {
                         best = d.group(1);
                         rawMaxX = mx;
                         rawMaxY = my;
+                        rawMaxMajor = mj.find() ? Integer.parseInt(mj.group(1)) : 0;
                     }
                 }
             }
@@ -405,7 +453,8 @@ public class StretchService {
         byte[] buf = new byte[sz];
         java.nio.ByteBuffer bb = java.nio.ByteBuffer.wrap(buf).order(java.nio.ByteOrder.LITTLE_ENDIAN);
         boolean[] act = new boolean[MAX];
-        int[] rx = new int[MAX], ry = new int[MAX];
+        int[] rx = new int[MAX], ry = new int[MAX], major = new int[MAX];
+        boolean[] ignored = new boolean[MAX];   // contacts the mistouch guard rejected
         ArrayList<Integer> order = new ArrayList<>();
         int slot = 0;
         boolean moved = false;
@@ -426,17 +475,32 @@ public class StretchService {
                     else if (code == 0x39) act[slot] = val >= 0;
                     else if (code == 0x35) { rx[slot] = val; moved = true; }
                     else if (code == 0x36) { ry[slot] = val; moved = true; }
+                    else if (code == 0x30) major[slot] = val;      // contact size
                 } else if (type == 0 && code == 0) {
                     boolean changed = false;
+                    for (int s = 0; s < MAX; s++) {
+                        if (!act[s]) { ignored[s] = false; major[s] = 0; continue; }
+                        // palm guard: a contact that is much bigger than a fingertip is dropped
+                        if (palmGuard && rawMaxMajor > 0 && major[s] > rawMaxMajor * 0.65) ignored[s] = true;
+                    }
+                    // ghost guard: a human cannot land 3+ fingers in the very same instant
+                    int fresh = 0;
+                    for (int s = 0; s < MAX; s++) if (act[s] && !ignored[s] && !order.contains(s)) fresh++;
+                    boolean burst = ghostGuard && fresh >= 3;
                     for (int i = order.size() - 1; i >= 0; i--) {
-                        if (!act[order.get(i)]) {
+                        if (!act[order.get(i)] || ignored[order.get(i)]) {
                             sendTouch(order, rx, ry, i, 1, downTime, logicalH);
                             order.remove(i);
                             changed = true;
                         }
                     }
                     for (int s = 0; s < MAX; s++) {
-                        if (act[s] && !order.contains(s)) {
+                        if (act[s] && !ignored[s] && !order.contains(s)) {
+                            // ghost guard: simultaneous burst, or more fingers than any game needs
+                            if (ghostGuard && (burst || order.size() >= 6)) { ignored[s] = true; continue; }
+                            // edge guard: only judged where the finger first lands, so a finger that
+                            // starts inside and slides toward the edge keeps working
+                            if (edgePx > 0 && curRot % 2 == 1 && inEdge(ry[s])) { ignored[s] = true; continue; }
                             order.add(s);
                             if (order.size() == 1) downTime = SystemClock.uptimeMillis();
                             sendTouch(order, rx, ry, order.size() - 1, 0, downTime, logicalH);
@@ -457,6 +521,12 @@ public class StretchService {
         }
     }
 
+    /** True if this raw Y is within the edge strip at either short end of a landscape screen. */
+    private boolean inEdge(int rawY) {
+        double py = Math.max(0, Math.min(1, rawY / (double) Math.max(1, rawMaxY))) * (physH - 1);
+        return Math.min(py, (physH - 1) - py) < edgePx;
+    }
+
     /**
      * Raw touch -> natural (portrait) pixels -> rotated landscape/portrait screen -> "logical"
      * coordinates, which is what the game thinks the screen is. Uses (size - 1) everywhere so the
@@ -469,8 +539,7 @@ public class StretchService {
         MotionEvent.PointerProperties[] pp = new MotionEvent.PointerProperties[n];
         MotionEvent.PointerCoords[] pc = new MotionEvent.PointerCoords[n];
         int rot = curRot;
-        double maxX = physW - 1, maxY = physH - 1;           // natural screen pixel range
-        double k = (logicalH - 1) / maxY;                     // stretched long side -> logical
+        double lw = logS - 1, lh = logicalH - 1;              // logical size: short side, long side
         for (int i = 0; i < n; i++) {
             int s = order.get(i);
             pp[i] = new MotionEvent.PointerProperties();
@@ -478,13 +547,12 @@ public class StretchService {
             pp[i].toolType = MotionEvent.TOOL_TYPE_FINGER;
             double nx = Math.max(0, Math.min(1, rx[s] / (double) Math.max(1, rawMaxX)));
             double ny = Math.max(0, Math.min(1, ry[s] / (double) Math.max(1, rawMaxY)));
-            double px = nx * maxX, py = ny * maxY;
             double lx, ly;
             switch (rot) {
-                case 1:  lx = py * k;            ly = maxX - px;       break;   // landscape, top at left
-                case 2:  lx = maxX - px;         ly = (maxY - py) * k; break;   // upside-down portrait
-                case 3:  lx = (maxY - py) * k;   ly = px;              break;   // landscape, top at right
-                default: lx = px;                ly = py * k;                   // portrait
+                case 1:  lx = ny * lh;        ly = (1 - nx) * lw;  break;   // landscape, top at left
+                case 2:  lx = (1 - nx) * lw;  ly = (1 - ny) * lh;  break;   // upside-down portrait
+                case 3:  lx = (1 - ny) * lh;  ly = nx * lw;        break;   // landscape, top at right
+                default: lx = nx * lw;        ly = ny * lh;                  // portrait
             }
             pc[i] = new MotionEvent.PointerCoords();
             pc[i].x = (float) lx;
@@ -564,10 +632,10 @@ public class StretchService {
             boolean land = rot % 2 == 1;
             Rect from, to;
             if (land) {
-                from = new Rect(0, 0, logicalH, physW);
+                from = new Rect(0, 0, logicalH, logS);
                 to = new Rect(0, 0, physH, physW);
             } else {
-                from = new Rect(0, 0, physW, logicalH);
+                from = new Rect(0, 0, logS, logicalH);
                 to = new Rect(0, 0, physW, physH);
             }
             project(rot, from, to);
