@@ -24,6 +24,7 @@ import java.util.regex.Pattern;
  *       dnd(true/false)  animations(true/false)  killBackground(true/false)
  *       edgeMm(0 = off)  palmGuard(true/false)  ghostGuard(true/false)  (mistouch guard, only with fill=true)
  *       maxFingers(6-10, used by ghostGuard)
+ *       footstepEq(0 = off, 1 = light, 2 = balanced, 3 = strong)  wifiLowLatency(true/false)  brightBoost(true/false)
  *       sharp(1.0-2.0: renders extra pixels for a sharper picture, costs FPS)
  *
  * fill=false: only "wm size". Black bars, touch lines up natively.
@@ -51,6 +52,7 @@ public class StretchService {
     private Object wms;
     private Method getRotation;
     private int gamePid = -1;
+    private android.media.audiofx.Equalizer eq;
     private boolean hookSet = false;
 
     public static void main(String[] args) {
@@ -68,7 +70,10 @@ public class StretchService {
                     args.length > 8 && args[8].equals("true"),
                     args.length > 9 && args[9].equals("true"),
                     args.length > 10 ? Double.parseDouble(args[10]) : 1.0,
-                    args.length > 11 ? Integer.parseInt(args[11]) : 8);
+                    args.length > 11 ? Integer.parseInt(args[11]) : 8,
+                    args.length > 12 ? Integer.parseInt(args[12]) : 0,
+                    args.length > 13 && args[13].equals("true"),
+                    args.length > 14 && args[14].equals("true"));
         } catch (Throwable e) {
             e.printStackTrace();
             if (s.owner()) s.cleanup();
@@ -80,7 +85,8 @@ public class StretchService {
 
     private void run(double ratio, boolean fillOn, String game, int hz,
                      boolean dnd, boolean anim, boolean kill, int edgeMm, boolean palm,
-                     boolean ghost, double scale, int fingers) {
+                     boolean ghost, double scale, int fingers, int footEq,
+                     boolean wifi, boolean bright) {
         maxFingers = Math.max(6, Math.min(10, fingers));
         palmGuard = palm;
         ghostGuard = ghost;
@@ -113,6 +119,7 @@ public class StretchService {
 
         startKeys();
         applyTweaks(hz, dnd, anim, kill);
+        String eqNote = (footEq > 0 ? startEq(footEq) : "") + extraTweaks(wifi, bright);
         sh("wm size " + logS + "x" + logL);
         if (sc > 1.001) {
             // keep the UI the same size: more pixels, proportionally more density
@@ -145,7 +152,8 @@ public class StretchService {
                 + (kill ? " | background closed" : "")
                 + (fill && edgeMm > 0 ? " | edge guard " + edgeMm + " mm" : "")
                 + (fill && palmGuard && rawMaxMajor > 0 ? " | palm guard" : "")
-                + (fill && ghostGuard ? " | ghost guard" : ""));
+                + (fill && ghostGuard ? " | ghost guard" : "")
+                + eqNote);
         watch(logL, game);
     }
 
@@ -243,12 +251,70 @@ public class StretchService {
     private synchronized void cleanup() {
         ended = true;
         stopRelay();
+        releaseEq();
         if (fill && physW > 0) resetProjection();
         sh("rm -f " + PID + "; wm size reset; " + RESTORE);
         stopKeys();
     }
 
     // ---- settings we change (refresh rate, game mode). Old values are saved first. ----
+
+    /**
+     * Experimental footstep EQ on the global audio output. Gently boosts the 1-6 kHz "scuff" range
+     * where footsteps live and trims the lowest bass. May be refused by HyperOS/Dolby: then the
+     * result line says so and nothing else is affected.
+     */
+    private String startEq(int level) {
+        try {
+            eq = new android.media.audiofx.Equalizer(0, 0);   // session 0 = whole output
+            short[] range = eq.getBandLevelRange();
+            // millibels: Light +3 dB, Balanced +4 dB (mids only, nothing cut), Strong +6 dB
+            int gain = level >= 3 ? 600 : level == 2 ? 400 : 300;
+            boolean shape = level != 2;                       // Balanced leaves bass and treble alone
+            for (short b = 0; b < eq.getNumberOfBands(); b++) {
+                int hz = eq.getCenterFreq(b) / 1000;
+                int g;
+                if (hz < 150) g = shape ? -gain / 2 : 0;
+                else if (hz < 700) g = 0;
+                else if (hz < 1800) g = gain / 3;
+                else if (hz < 6000) g = gain;
+                else if (hz < 12000) g = shape ? gain / 2 : 0;
+                else g = 0;
+                eq.setBandLevel(b, (short) Math.max(range[0], Math.min(range[1], g)));
+            }
+            eq.setEnabled(true);
+            if (!eq.getEnabled()) { releaseEq(); return " | footstep EQ was refused by the phone"; }
+            return " | footstep EQ " + (level >= 3 ? "strong" : level == 2 ? "balanced" : "light");
+        } catch (Throwable e) {
+            releaseEq();
+            return " | footstep EQ unavailable (" + why(e) + ")";
+        }
+    }
+
+    /** Wi-Fi low latency and brightness boost. Old values are saved and restored on reset. */
+    private String extraTweaks(boolean wifi, boolean bright) {
+        StringBuilder note = new StringBuilder();
+        if (bright) {
+            saveUndo("system", "screen_brightness_mode");
+            saveUndo("system", "screen_brightness");
+            sh("settings put system screen_brightness_mode 0; settings put system screen_brightness 217");
+            note.append(" | brightness boost");
+        }
+        if (wifi) {
+            String out = sh("cmd wifi force-low-latency-mode enabled").trim();
+            if (out.isEmpty()) {
+                addUndoRaw("cmd wifi force-low-latency-mode disabled");
+                note.append(" | Wi-Fi low latency");
+            } else {
+                note.append(" | Wi-Fi low latency not supported");
+            }
+        }
+        return note.toString();
+    }
+
+    private void releaseEq() {
+        try { if (eq != null) { eq.release(); eq = null; } } catch (Throwable ignored) { }
+    }
 
     private int physicalDpi() {
         Matcher dm = Pattern.compile("Physical density: (\\d+)").matcher(sh("wm density"));

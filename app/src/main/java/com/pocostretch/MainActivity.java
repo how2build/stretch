@@ -7,6 +7,8 @@ import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
+import android.os.BatteryManager;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
@@ -60,6 +62,10 @@ public class MainActivity extends Activity {
     private double ratio;
     private int hz, edgeMm;
     private float sharp = 1.0f;
+    private TextView healthText;
+    private CheckBox wifiLow, bright;
+    private int eqLevel;
+    private final ArrayList<Button> eqButtons = new ArrayList<>();
     private int maxF = 8;
     private final ArrayList<Button> fingerButtons = new ArrayList<>();
     private static final int[] FINGERS = {6, 8, 10};
@@ -134,7 +140,22 @@ public class MainActivity extends Activity {
         allow = check("Allow Play with Fill  (only after Test worked)", saved.getBoolean("fillplay", false), "fillplay");
         shape.addView(allow);
 
-        // ---- refresh rate ----
+        // ---- phone health ----
+
+    private void refreshHealth() {
+        Intent b = registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+        if (b == null) { healthText.setText("Could not read battery info."); return; }
+        double temp = b.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) / 10.0;
+        int level = b.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
+        boolean charging = b.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0;
+        String verdict = temp < 38 ? "Cool, good to play" : temp < 42 ? "Warm, fine for now"
+                : "Hot: the phone may slow down. Unplug, remove the case, let it cool.";
+        healthText.setText(String.format(Locale.US, "Battery %d%%  \u2022  %.1f \u00B0C  \u2022  %s\n%s",
+                level, temp, charging ? "charging" : "not charging", verdict));
+        healthText.setTextColor(temp < 38 ? GREEN : temp < 42 ? CYAN : RED);
+    }
+
+    // ---- refresh rate ----
         LinearLayout hzCard = card(page, "REFRESH RATE");
         hzValues = supportedRates();
         if (hzValues.length <= 1) {
@@ -171,6 +192,23 @@ public class MainActivity extends Activity {
         shCard.addView(shRow, matchWrap(10));
         pickSharp(sharp);
 
+        // ---- footstep sound ----
+        LinearLayout eqCard = card(page, "FOOTSTEP SOUND  (experimental)");
+        eqCard.addView(text("Tries to gently boost the sound range where footsteps are and trim extra bass, "
+                + "like an equalizer. Android or HyperOS may refuse it: the status line tells you. "
+                + "Keep your volume sensible.", 13, DIM));
+        LinearLayout eqRow = row();
+        eqLevel = saved.getInt("eq", 0);
+        String[] eqNames = {"Off", "Light", "Balanced", "Strong"};
+        for (int i = 0; i < eqNames.length; i++) {
+            int v = i;
+            Button b = chip(eqNames[i], () -> pickEq(v));
+            eqButtons.add(b);
+            eqRow.addView(b, chipParams());
+        }
+        eqCard.addView(eqRow, matchWrap(10));
+        pickEq(eqLevel);
+
         // ---- game mode ----
         LinearLayout gmCard = card(page, "GAME MODE");
         gmCard.addView(text("Pick what you want while you play. Settings are put back when you leave "
@@ -181,6 +219,10 @@ public class MainActivity extends Activity {
         gmCard.addView(gmDnd);
         gmCard.addView(gmAnim);
         gmCard.addView(gmKill);
+        wifiLow = check("Wi-Fi low-latency mode  (steadier ping on Wi-Fi)", saved.getBoolean("wifiLow", false), "wifiLow");
+        bright = check("Brightness boost  (about 85%, puts it back after)", saved.getBoolean("bright", false), "bright");
+        gmCard.addView(wifiLow);
+        gmCard.addView(bright);
 
         // ---- mistouch guard ----
         LinearLayout mtCard = card(page, "MISTOUCH + GHOST GUARD");
@@ -215,6 +257,13 @@ public class MainActivity extends Activity {
         mtCard.addView(fRow, matchWrap(8));
         pickFingers(maxF);
 
+        // ---- phone health ----
+        LinearLayout healthCard = card(page, "PHONE HEALTH");
+        healthText = text("", 14, DIM);
+        healthCard.addView(healthText);
+        healthCard.addView(button("Refresh", CHIP, this::refreshHealth));
+        refreshHealth();
+
         // ---- ping ----
         LinearLayout pingCard = card(page, "PING CHECK");
         pingText = text("Tap to measure your internet delay.", 14, DIM);
@@ -244,6 +293,7 @@ public class MainActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
+        if (healthText != null) refreshHealth();
         try {
             if (!Shizuku.pingBinder() || Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) return;
         } catch (Throwable e) { return; }
@@ -279,6 +329,12 @@ public class MainActivity extends Activity {
         StringBuilder sb = new StringBuilder();
         for (int v : values) if (v > 0) sb.append(sb.length() == 0 ? "" : ", ").append(v);
         return sb.toString();
+    }
+
+    private void pickEq(int value) {
+        eqLevel = value;
+        saved.edit().putInt("eq", value).apply();
+        for (int i = 0; i < eqButtons.size(); i++) styleChip(eqButtons.get(i), i == value);
     }
 
     private void pickFingers(int value) {
@@ -593,7 +649,7 @@ public class MainActivity extends Activity {
                 + "CLASSPATH='" + getApplicationInfo().sourceDir + "' setsid app_process /system/bin "
                 + StretchService.class.getName() + " " + ratio + " " + stretch.isChecked()
                 + " '" + game + "' " + hz + " " + gmDnd.isChecked() + " " + gmAnim.isChecked()
-                + " " + gmKill.isChecked() + " " + edgeMm + " " + palm.isChecked() + " " + ghost.isChecked() + " " + sharp + " " + maxF + " >" + log + " 2>&1 </dev/null &\n"
+                + " " + gmKill.isChecked() + " " + edgeMm + " " + palm.isChecked() + " " + ghost.isChecked() + " " + sharp + " " + maxF + " " + eqLevel + " " + wifiLow.isChecked() + " " + bright.isChecked() + " >" + log + " 2>&1 </dev/null &\n"
                 + "i=0\n"
                 + "while [ $i -lt 150 ] && ! grep -q '^RESULT:' " + log + " 2>/dev/null; do sleep 0.1; i=$((i+1)); done\n"
                 + "cat " + log;
