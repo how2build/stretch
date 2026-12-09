@@ -23,6 +23,7 @@ import java.util.regex.Pattern;
  * v1.0. Args: ratio  fill(true/false)  game(package or empty)  hz(0 = leave alone)
  *       dnd(true/false)  animations(true/false)  killBackground(true/false)
  *       edgeMm(0 = off)  palmGuard(true/false)  ghostGuard(true/false)  (mistouch guard, only with fill=true)
+ *       maxFingers(6-10, used by ghostGuard)
  *       sharp(1.0-2.0: renders extra pixels for a sharper picture, costs FPS)
  *
  * fill=false: only "wm size". Black bars, touch lines up natively.
@@ -66,7 +67,8 @@ public class StretchService {
                     args.length > 7 ? Integer.parseInt(args[7]) : 0,
                     args.length > 8 && args[8].equals("true"),
                     args.length > 9 && args[9].equals("true"),
-                    args.length > 10 ? Double.parseDouble(args[10]) : 1.0);
+                    args.length > 10 ? Double.parseDouble(args[10]) : 1.0,
+                    args.length > 11 ? Integer.parseInt(args[11]) : 8);
         } catch (Throwable e) {
             e.printStackTrace();
             if (s.owner()) s.cleanup();
@@ -78,7 +80,8 @@ public class StretchService {
 
     private void run(double ratio, boolean fillOn, String game, int hz,
                      boolean dnd, boolean anim, boolean kill, int edgeMm, boolean palm,
-                     boolean ghost, double scale) {
+                     boolean ghost, double scale, int fingers) {
+        maxFingers = Math.max(6, Math.min(10, fingers));
         palmGuard = palm;
         ghostGuard = ghost;
         fill = fillOn;
@@ -324,6 +327,7 @@ public class StretchService {
     private int edgePx = 0;              // 0 = edge guard off
     private boolean palmGuard = false;
     private boolean ghostGuard = false;
+    private int maxFingers = 8;
     private Object imObj;
     private Method imInject;
     private boolean inject3;
@@ -483,10 +487,10 @@ public class StretchService {
                         // palm guard: a contact that is much bigger than a fingertip is dropped
                         if (palmGuard && rawMaxMajor > 0 && major[s] > rawMaxMajor * 0.65) ignored[s] = true;
                     }
-                    // ghost guard: a human cannot land 3+ fingers in the very same instant
+                    // ghost guard: a human cannot land 4+ fingers in the very same instant
                     int fresh = 0;
                     for (int s = 0; s < MAX; s++) if (act[s] && !ignored[s] && !order.contains(s)) fresh++;
-                    boolean burst = ghostGuard && fresh >= 3;
+                    boolean burst = ghostGuard && fresh >= 4;
                     for (int i = order.size() - 1; i >= 0; i--) {
                         if (!act[order.get(i)] || ignored[order.get(i)]) {
                             sendTouch(order, rx, ry, i, 1, downTime, logicalH);
@@ -496,8 +500,8 @@ public class StretchService {
                     }
                     for (int s = 0; s < MAX; s++) {
                         if (act[s] && !ignored[s] && !order.contains(s)) {
-                            // ghost guard: simultaneous burst, or more fingers than any game needs
-                            if (ghostGuard && (burst || order.size() >= 6)) { ignored[s] = true; continue; }
+                            // ghost guard: simultaneous burst, or more fingers than your limit
+                            if (ghostGuard && (burst || order.size() >= maxFingers)) { ignored[s] = true; continue; }
                             // edge guard: only judged where the finger first lands, so a finger that
                             // starts inside and slides toward the edge keeps working
                             if (edgePx > 0 && curRot % 2 == 1 && inEdge(ry[s])) { ignored[s] = true; continue; }

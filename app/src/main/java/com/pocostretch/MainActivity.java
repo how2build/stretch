@@ -60,6 +60,9 @@ public class MainActivity extends Activity {
     private double ratio;
     private int hz, edgeMm;
     private float sharp = 1.0f;
+    private int maxF = 8;
+    private final ArrayList<Button> fingerButtons = new ArrayList<>();
+    private static final int[] FINGERS = {6, 8, 10};
     private final ArrayList<Button> sharpButtons = new ArrayList<>();
     private static final float[] SCALES = {1.0f, 1.25f, 1.5f};
     private final ArrayList<Button> edgeButtons = new ArrayList<>();
@@ -198,9 +201,19 @@ public class MainActivity extends Activity {
         palm = check("Palm guard  (ignores contacts much bigger than a fingertip)",
                 saved.getBoolean("palm", false), "palm");
         mtCard.addView(palm);
-        ghost = check("Ghost guard  (ignores 3+ touches at the same instant, and more than 6 fingers)",
+        ghost = check("Ghost guard  (ignores 4+ touches at the same instant, and fingers over the limit)",
                 saved.getBoolean("ghost", false), "ghost");
         mtCard.addView(ghost);
+        mtCard.addView(text("Finger limit for Ghost guard (6-finger players: pick 8 or 10)", 13, Color.WHITE), matchWrap(8));
+        LinearLayout fRow = row();
+        maxF = saved.getInt("maxF", 8);
+        for (int v : FINGERS) {
+            Button b = chip(v + " fingers", () -> pickFingers(v));
+            fingerButtons.add(b);
+            fRow.addView(b, chipParams());
+        }
+        mtCard.addView(fRow, matchWrap(8));
+        pickFingers(maxF);
 
         // ---- ping ----
         LinearLayout pingCard = card(page, "PING CHECK");
@@ -282,6 +295,12 @@ public class MainActivity extends Activity {
         StringBuilder sb = new StringBuilder();
         for (int v : values) if (v > 0) sb.append(sb.length() == 0 ? "" : ", ").append(v);
         return sb.toString();
+    }
+
+    private void pickFingers(int value) {
+        maxF = value;
+        saved.edit().putInt("maxF", value).apply();
+        for (int i = 0; i < fingerButtons.size(); i++) styleChip(fingerButtons.get(i), FINGERS[i] == value);
     }
 
     private void pickSharp(float value) {
@@ -590,7 +609,7 @@ public class MainActivity extends Activity {
                 + "CLASSPATH='" + getApplicationInfo().sourceDir + "' setsid app_process /system/bin "
                 + StretchService.class.getName() + " " + ratio + " " + stretch.isChecked()
                 + " '" + game + "' " + hz + " " + gmDnd.isChecked() + " " + gmAnim.isChecked()
-                + " " + gmKill.isChecked() + " " + edgeMm + " " + palm.isChecked() + " " + ghost.isChecked() + " " + sharp + " >" + log + " 2>&1 </dev/null &\n"
+                + " " + gmKill.isChecked() + " " + edgeMm + " " + palm.isChecked() + " " + ghost.isChecked() + " " + sharp + " " + maxF + " >" + log + " 2>&1 </dev/null &\n"
                 + "i=0\n"
                 + "while [ $i -lt 150 ] && ! grep -q '^RESULT:' " + log + " 2>/dev/null; do sleep 0.1; i=$((i+1)); done\n"
                 + "cat " + log;
