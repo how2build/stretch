@@ -1,18 +1,17 @@
 <?xml version="1.0" encoding="utf-8"?>
 <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
     <background>
-        <shape><solid android:color="#141A2B"/></shape>
+        <shape><solid android:color="#07080F"/></shape>
     </background>
     <foreground>
         <vector android:width="108dp" android:height="108dp"
             android:viewportWidth="108" android:viewportHeight="108">
-            <!-- screen frame -->
-            <path android:strokeColor="#FF8A1F" android:strokeWidth="4" android:strokeLineJoin="round"
-                android:pathData="M27,37H81V71H27Z"/>
-            <!-- stretch arrows -->
-            <path android:strokeColor="#FFFFFF" android:strokeWidth="4" android:strokeLineCap="round"
-                android:strokeLineJoin="round"
-                android:pathData="M37,54H71 M44,47L37,54L44,61 M64,47L71,54L64,61"/>
+            <path android:fillColor="#00E5FF"
+                android:pathData="M20,54L38,38L38,47L47,47L47,61L38,61L38,70Z"/>
+            <path android:fillColor="#8B5CFF"
+                android:pathData="M88,54L70,38L70,47L61,47L61,61L70,61L70,70Z"/>
+            <path android:fillColor="#FFFFFF"
+                android:pathData="M51,36H57V72H51Z"/>
         </vector>
     </foreground>
 </adaptive-icon>

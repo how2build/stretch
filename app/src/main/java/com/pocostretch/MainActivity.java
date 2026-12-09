@@ -5,7 +5,7 @@ import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
-import android.os.Build;
+import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
@@ -13,10 +13,15 @@ import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.net.ConnectivityManager;
+import android.net.NetworkCapabilities;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.view.Display;
 import android.view.Gravity;
+import android.view.View;
 import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.ImageView;
@@ -27,24 +32,33 @@ import android.widget.TextView;
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
 import java.lang.reflect.Method;
+import java.net.InetSocketAddress;
+import java.net.Socket;
+import java.util.ArrayList;
 import java.util.Locale;
+import java.util.TreeSet;
 import java.util.function.Consumer;
 import rikka.shizuku.Shizuku;
 
 public class MainActivity extends Activity {
-    private static final int BG = 0xFF0D1120, CARD = 0xFF1A2138, ACCENT = 0xFFFF8A1F,
-            GREEN = 0xFF3DDC84, RED = 0xFFFF6B6B, GREY = 0xFF9AA3BA;
-    private static final String[] NAMES = {"16:9", "16:10", "3:2", "4:3 iPad"};
+    // H2B look: near-black, cyan + violet glow
+    private static final int BG = 0xFF07080F, CARD = 0xFF11131F, LINE = 0xFF262A44,
+            CYAN = 0xFF00E5FF, VIOLET = 0xFF8B5CFF, DIM = 0xFF8E94B3,
+            GREEN = 0xFF35F2A0, RED = 0xFFFF5C7A, CHIP = 0xFF1B1F33;
+    private static final String[] NAMES = {"16:9", "16:10", "3:2", "4:3"};
     private static final double[] RATIOS = {16 / 9.0, 1.6, 1.5, 4 / 3.0};
+    static final int NOTIF = 7;
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Button[] presets = new Button[RATIOS.length];
+    private final ArrayList<Button> hzButtons = new ArrayList<>();
+    private int[] hzValues = {0};
     private SharedPreferences saved;
-    private TextView status, ratioText;
+    private TextView status, ratioText, pingText;
     private CheckBox stretch, allow;
     private SeekBar slider;
     private double ratio;
-    static final int NOTIF = 7;
+    private int hz;
     private int request, answered;
     private Runnable tick;
 
@@ -54,42 +68,51 @@ public class MainActivity extends Activity {
         ratio = saved.getFloat("ratio", 1.6f);
 
         LinearLayout page = column();
-        page.setPadding(dp(18), dp(24), dp(18), dp(24));
+        page.setPadding(dp(16), dp(22), dp(16), dp(28));
 
+        // ---- header ----
         LinearLayout header = row();
+        header.setBackground(gradient(0xFF1A1442, 0xFF0B2A3A, 22));
+        header.setPadding(dp(18), dp(18), dp(18), dp(18));
         ImageView logo = new ImageView(this);
         logo.setImageResource(R.drawable.ic_launcher);
-        header.addView(logo, new LinearLayout.LayoutParams(dp(56), dp(56)));
-        TextView title = text("PocoStretch", 26, Color.WHITE);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
-        title.setPadding(dp(14), 0, 0, 0);
-        header.addView(title);
-        page.addView(header);
+        header.addView(logo, new LinearLayout.LayoutParams(dp(64), dp(64)));
+        LinearLayout names = column();
+        names.setPadding(dp(14), 0, 0, 0);
+        TextView title = text("H2B", 34, Color.WHITE);
+        title.setTypeface(Typeface.create("sans-serif-black", Typeface.BOLD));
+        title.setLetterSpacing(0.12f);
+        TextView sub = text("STRETCH  \u2022  TOUCH  \u2022  SPEED", 11, CYAN);
+        sub.setLetterSpacing(0.2f);
+        names.addView(title);
+        names.addView(sub);
+        header.addView(names);
+        page.addView(header, matchWrap(0));
 
-        LinearLayout statusCard = card(page);
-        status = text("Start Shizuku, then tap Connect", 14, GREY);
+        // ---- status ----
+        LinearLayout statusCard = card(page, "STATUS");
+        status = text("Start Shizuku, then tap Connect", 14, DIM);
         status.setTextIsSelectable(true);
         statusCard.addView(status);
-        statusCard.addView(button("Connect", CARD, this::connect));
+        statusCard.addView(button("Connect", CHIP, this::connect));
 
-        LinearLayout shape = card(page);
-        ratioText = text("", 18, Color.WHITE);
+        // ---- screen shape ----
+        LinearLayout shape = card(page, "SCREEN SHAPE");
+        ratioText = text("", 20, Color.WHITE);
+        ratioText.setTypeface(Typeface.DEFAULT_BOLD);
         shape.addView(ratioText);
-        LinearLayout buttons = row();
+        LinearLayout chips = row();
         for (int i = 0; i < RATIOS.length; i++) {
             double value = RATIOS[i];
-            presets[i] = button(NAMES[i], CARD, () -> select(value));
-            presets[i].setPadding(0, 0, 0, 0);
-            presets[i].setTextSize(13);
-            buttons.addView(presets[i], new LinearLayout.LayoutParams(0, dp(48), 1));
+            presets[i] = chip(NAMES[i], () -> select(value));
+            chips.addView(presets[i], chipParams());
         }
-        shape.addView(buttons);
-        // Custom shape: 1.33 to 1.78 in steps of 0.01.
+        shape.addView(chips, matchWrap(8));
         slider = new SeekBar(this);
         slider.setMax(45);
-        slider.setProgressTintList(ColorStateList.valueOf(ACCENT));
-        slider.setThumbTintList(ColorStateList.valueOf(ACCENT));
-        slider.setPadding(dp(16), dp(14), dp(16), dp(14));
+        slider.setProgressTintList(ColorStateList.valueOf(CYAN));
+        slider.setThumbTintList(ColorStateList.valueOf(CYAN));
+        slider.setPadding(dp(16), dp(14), dp(16), dp(6));
         slider.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override public void onProgressChanged(SeekBar bar, int p, boolean fromUser) {
                 if (fromUser) select((133 + p) / 100.0);
@@ -98,27 +121,62 @@ public class MainActivity extends Activity {
             @Override public void onStopTrackingTouch(SeekBar bar) { }
         });
         shape.addView(slider);
-        stretch = new CheckBox(this);
-        stretch.setText("Fill black bars (stretch + touch relay, experimental)");
-        stretch.setTextColor(Color.WHITE);
-        stretch.setButtonTintList(ColorStateList.valueOf(ACCENT));
-        stretch.setChecked(saved.getBoolean("fill", false));
-        stretch.setOnCheckedChangeListener((v, on) -> saved.edit().putBoolean("fill", on).apply());
+        stretch = check("Fill black bars  (stretch + touch relay)", saved.getBoolean("fill", false), "fill");
         shape.addView(stretch);
-        allow = new CheckBox(this);
-        allow.setText("Allow Play with Fill (only after Test worked)");
-        allow.setTextColor(Color.WHITE);
-        allow.setButtonTintList(ColorStateList.valueOf(ACCENT));
-        allow.setChecked(saved.getBoolean("fillplay", false));
-        allow.setOnCheckedChangeListener((v, on) -> saved.edit().putBoolean("fillplay", on).apply());
+        allow = check("Allow Play with Fill  (only after Test worked)", saved.getBoolean("fillplay", false), "fillplay");
         shape.addView(allow);
 
-        page.addView(button("PLAY CODM", ACCENT, () -> play(ratio)));
-        page.addView(button("Test for 10 seconds", CARD, () -> start(ratio, "")));
-        page.addView(button("Reset screen", CARD, this::connect));
+        // ---- refresh rate ----
+        LinearLayout hzCard = card(page, "REFRESH RATE");
+        hzValues = supportedRates();
+        if (hzValues.length <= 1) {
+            hzCard.addView(text("Your screen only supports "
+                    + (hzValues.length == 1 ? hzValues[0] : 60) + " Hz, nothing to boost.", 14, DIM));
+            hz = 0;
+        } else {
+            hzCard.addView(text("Locks your screen to the speed you pick while you play, "
+                    + "and puts it back after. Your screen supports: " + joinRates(hzValues) + " Hz.", 13, DIM));
+            LinearLayout hzRow = row();
+            int def = hzValues[hzValues.length - 1];
+            hz = saved.getInt("hz", def);
+            for (int v : hzValues) {
+                Button b = chip(v == 0 ? "Off" : v + " Hz", () -> pickHz(v));
+                hzButtons.add(b);
+                hzRow.addView(b, chipParams());
+            }
+            hzCard.addView(hzRow, matchWrap(10));
+            pickHz(hz);
+        }
 
-        TextView help = text("Screen stuck? Tap Reset screen, or run: wm size reset", 12, GREY);
-        help.setPadding(0, dp(12), 0, 0);
+        // ---- ping ----
+        LinearLayout pingCard = card(page, "PING CHECK");
+        pingText = text("Tap to measure your internet delay.", 14, DIM);
+        pingCard.addView(pingText);
+        pingCard.addView(button("Check ping", CHIP, this::ping));
+
+        // ---- aim tips ----
+        LinearLayout aimCard = card(page, "AIM HELP");
+        TextView tips = text(
+                "These are CODM's own settings, nothing is changed for you:\n\n"
+                + "\u2022 Lower sensitivity first, then raise it a little at a time. Change one thing per match.\n"
+                + "\u2022 Keep ADS sensitivity lower than hip-fire.\n"
+                + "\u2022 Try Gyroscope for ADS only, start low.\n"
+                + "\u2022 Use a left + right fire button layout.\n"
+                + "\u2022 Turn on the game's own Aim Assist option if your version has it.\n"
+                + "\u2022 Warm up 5 minutes in the Firing Range.\n\n"
+                + "Menu names change between versions: look under Settings \u2192 Controls.", 13, DIM);
+        tips.setVisibility(View.GONE);
+        aimCard.addView(button("Show / hide tips", CHIP, () ->
+                tips.setVisibility(tips.getVisibility() == View.GONE ? View.VISIBLE : View.GONE)));
+        aimCard.addView(tips);
+
+        // ---- actions ----
+        page.addView(bigButton("PLAY CODM", () -> play(ratio)), matchWrap(18, 66));
+        page.addView(button("Test  (resets by itself)", CHIP, () -> start(ratio, "")));
+        page.addView(button("Reset screen", CHIP, this::connect));
+
+        TextView help = text("Screen stuck?  Volume Down x3, or the notification, or: wm size reset", 12, DIM);
+        help.setPadding(0, dp(14), 0, 0);
         page.addView(help);
 
         ScrollView scroll = new ScrollView(this);
@@ -135,7 +193,6 @@ public class MainActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
-        // Remove the reset notification if nothing is stretched anymore.
         try {
             if (!Shizuku.pingBinder() || Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) return;
         } catch (Throwable e) { return; }
@@ -145,6 +202,88 @@ public class MainActivity extends Activity {
         }).start();
     }
 
+    // ---- refresh rate ----
+
+    /** Rates this screen really supports at its current size, lowest first, with 0 (= Off) in front. */
+    private int[] supportedRates() {
+        TreeSet<Integer> set = new TreeSet<>();
+        try {
+            Display d = getDisplay();
+            Display.Mode cur = d.getMode();
+            for (Display.Mode m : d.getSupportedModes()) {
+                if (m.getPhysicalWidth() == cur.getPhysicalWidth()
+                        && m.getPhysicalHeight() == cur.getPhysicalHeight()) {
+                    set.add(Math.round(m.getRefreshRate()));
+                }
+            }
+        } catch (Throwable ignored) { }
+        if (set.size() <= 1) return set.isEmpty() ? new int[]{60} : new int[]{set.first()};
+        int[] out = new int[set.size() + 1];
+        int i = 1;
+        for (int v : set) out[i++] = v;
+        return out;
+    }
+
+    private static String joinRates(int[] values) {
+        StringBuilder sb = new StringBuilder();
+        for (int v : values) if (v > 0) sb.append(sb.length() == 0 ? "" : ", ").append(v);
+        return sb.toString();
+    }
+
+    private void pickHz(int value) {
+        hz = value;
+        saved.edit().putInt("hz", value).apply();
+        for (int i = 0; i < hzButtons.size(); i++) {
+            styleChip(hzButtons.get(i), hzValues[i] == value);
+        }
+    }
+
+    // ---- ping ----
+
+    private void ping() {
+        pingText.setText("Measuring...");
+        pingText.setTextColor(CYAN);
+        new Thread(() -> {
+            long best = Long.MAX_VALUE, sum = 0;
+            int ok = 0;
+            for (int i = 0; i < 5; i++) {
+                long t0 = System.nanoTime();
+                try (Socket s = new Socket()) {
+                    s.connect(new InetSocketAddress("1.1.1.1", 443), 2000);
+                    long ms = (System.nanoTime() - t0) / 1000000;
+                    best = Math.min(best, ms);
+                    sum += ms;
+                    ok++;
+                } catch (Exception ignored) { }
+                try { Thread.sleep(120); } catch (InterruptedException ignored) { }
+            }
+            String net = "network";
+            try {
+                ConnectivityManager cm = getSystemService(ConnectivityManager.class);
+                NetworkCapabilities nc = cm.getNetworkCapabilities(cm.getActiveNetwork());
+                if (nc != null && nc.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) net = "Wi-Fi";
+                else if (nc != null && nc.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) net = "mobile data";
+            } catch (Throwable ignored) { }
+            final String where = net;
+            final int count = ok;
+            final long avg = ok > 0 ? sum / ok : 0, low = best;
+            main.post(() -> {
+                if (count == 0) {
+                    pingText.setText("No answer. Check your internet.");
+                    pingText.setTextColor(RED);
+                    return;
+                }
+                String verdict = avg < 40 ? "Great" : avg < 80 ? "Okay" : "High";
+                pingText.setText(verdict + ": about " + avg + " ms (best " + low + " ms) on " + where
+                        + "\nThis is your internet delay to Cloudflare, not CODM's server."
+                        + (avg >= 80 ? "\nTry 5 GHz Wi-Fi close to the router, pause downloads, and pick a nearer CODM server." : ""));
+                pingText.setTextColor(avg < 40 ? GREEN : avg < 80 ? CYAN : RED);
+            });
+        }).start();
+    }
+
+    // ---- notification / countdown ----
+
     private void notice(boolean test) {
         NotificationManager nm = getSystemService(NotificationManager.class);
         nm.createNotificationChannel(new NotificationChannel("reset", "Reset screen",
@@ -153,7 +292,7 @@ public class MainActivity extends Activity {
                 PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
         Notification.Builder b = new Notification.Builder(this, "reset")
                 .setSmallIcon(android.R.drawable.ic_menu_revert)
-                .setContentTitle("Screen is stretched")
+                .setContentTitle("H2B is active")
                 .setContentText("Tap to reset screen (or press Volume Down 3 times)")
                 .setContentIntent(tap)
                 .addAction(new Notification.Action.Builder(null, "Reset screen", tap).build())
@@ -178,7 +317,7 @@ public class MainActivity extends Activity {
             cancelNotice();
             return;
         }
-        show("Test running. Auto reset in " + left + " s\nVolume Down x3 = reset now", ACCENT);
+        show("Test running. Auto reset in " + left + " s\nVolume Down x3 = reset now", CYAN);
         tick = () -> countdown(left - 1);
         main.postDelayed(tick, 1000);
     }
@@ -186,13 +325,14 @@ public class MainActivity extends Activity {
     private void select(double value) {
         ratio = value;
         saved.edit().putFloat("ratio", (float) value).apply();
-        ratioText.setText(String.format(Locale.US, "Screen shape  %.2f : 1", value));
+        ratioText.setText(String.format(Locale.US, "%.2f : 1", value));
         slider.setProgress((int) Math.round(value * 100) - 133);
         for (int i = 0; i < RATIOS.length; i++) {
-            boolean on = Math.abs(RATIOS[i] - value) < 0.002;
-            presets[i].setBackground(round(on ? ACCENT : 0xFF2A3354));
+            styleChip(presets[i], Math.abs(RATIOS[i] - value) < 0.002);
         }
     }
+
+    // ---- small UI helpers ----
 
     private int dp(int v) {
         return Math.round(v * getResources().getDisplayMetrics().density);
@@ -210,14 +350,40 @@ public class MainActivity extends Activity {
         return l;
     }
 
-    private LinearLayout card(LinearLayout parent) {
-        LinearLayout c = column();
-        c.setBackground(round(CARD));
-        c.setPadding(dp(14), dp(14), dp(14), dp(14));
+    private LinearLayout.LayoutParams matchWrap(int topDp) {
         LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        p.topMargin = dp(16);
-        parent.addView(c, p);
+        p.topMargin = dp(topDp);
+        return p;
+    }
+
+    private LinearLayout.LayoutParams matchWrap(int topDp, int heightDp) {
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(heightDp));
+        p.topMargin = dp(topDp);
+        return p;
+    }
+
+    private LinearLayout.LayoutParams chipParams() {
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(0, dp(46), 1);
+        p.setMargins(dp(3), 0, dp(3), 0);
+        return p;
+    }
+
+    private LinearLayout card(LinearLayout parent, String label) {
+        LinearLayout c = column();
+        GradientDrawable d = new GradientDrawable();
+        d.setColor(CARD);
+        d.setCornerRadius(dp(18));
+        d.setStroke(dp(1), LINE);
+        c.setBackground(d);
+        c.setPadding(dp(16), dp(14), dp(16), dp(16));
+        TextView t = text(label, 11, CYAN);
+        t.setLetterSpacing(0.2f);
+        t.setTypeface(Typeface.DEFAULT_BOLD);
+        t.setPadding(0, 0, 0, dp(8));
+        c.addView(t);
+        parent.addView(c, matchWrap(14));
         return c;
     }
 
@@ -229,32 +395,80 @@ public class MainActivity extends Activity {
         return t;
     }
 
-    private GradientDrawable round(int color) {
+    private GradientDrawable gradient(int from, int to, int radiusDp) {
+        GradientDrawable d = new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, new int[]{from, to});
+        d.setCornerRadius(dp(radiusDp));
+        return d;
+    }
+
+    private GradientDrawable solid(int color, int radiusDp) {
         GradientDrawable d = new GradientDrawable();
         d.setColor(color);
-        d.setCornerRadius(dp(14));
-        d.setStroke(dp(1), 0xFF35406A);
+        d.setCornerRadius(dp(radiusDp));
         return d;
+    }
+
+    private Button chip(String label, Runnable action) {
+        Button b = new Button(this);
+        b.setText(label);
+        b.setAllCaps(false);
+        b.setTextSize(13);
+        b.setPadding(0, 0, 0, 0);
+        b.setStateListAnimator(null);
+        b.setOnClickListener(v -> action.run());
+        styleChip(b, false);
+        return b;
+    }
+
+    private void styleChip(Button b, boolean on) {
+        b.setBackground(on ? gradient(VIOLET, CYAN, 12) : solid(CHIP, 12));
+        b.setTextColor(on ? BG : Color.WHITE);
+        b.setTypeface(on ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
     }
 
     private Button button(String label, int color, Runnable action) {
         Button b = new Button(this);
         b.setText(label);
         b.setAllCaps(false);
-        b.setTextColor(color == ACCENT ? BG : Color.WHITE);
-        b.setBackground(round(color == CARD ? 0xFF2A3354 : color));
+        b.setTextColor(Color.WHITE);
+        b.setBackground(solid(color, 14));
+        b.setStateListAnimator(null);
         b.setOnClickListener(v -> action.run());
-        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(color == ACCENT ? 64 : 48));
-        p.topMargin = dp(10);
-        b.setLayoutParams(p);
+        b.setLayoutParams(matchWrap(10, 48));
         return b;
+    }
+
+    private Button bigButton(String label, Runnable action) {
+        Button b = new Button(this);
+        b.setText(label);
+        b.setAllCaps(false);
+        b.setTextSize(18);
+        b.setTypeface(Typeface.create("sans-serif-black", Typeface.BOLD));
+        b.setLetterSpacing(0.15f);
+        b.setTextColor(BG);
+        b.setBackground(gradient(VIOLET, CYAN, 18));
+        b.setStateListAnimator(null);
+        b.setOnClickListener(v -> action.run());
+        return b;
+    }
+
+    private CheckBox check(String label, boolean on, String key) {
+        CheckBox c = new CheckBox(this);
+        c.setText(label);
+        c.setTextSize(13);
+        c.setTextColor(Color.WHITE);
+        c.setButtonTintList(ColorStateList.valueOf(CYAN));
+        c.setChecked(on);
+        c.setOnCheckedChangeListener((v, now) -> saved.edit().putBoolean(key, now).apply());
+        return c;
     }
 
     private void show(String message, int color) {
         status.setText(message);
         status.setTextColor(color);
     }
+
+    // ---- Shizuku + helper ----
 
     /** True if Shizuku can be used; otherwise says why. */
     private boolean ready() {
@@ -265,7 +479,7 @@ public class MainActivity extends Activity {
             }
             if (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
                 Shizuku.requestPermission(1);
-                show("Allow the request, then tap the button again", ACCENT);
+                show("Allow the request, then tap the button again", CYAN);
                 return false;
             }
             return true;
@@ -275,12 +489,12 @@ public class MainActivity extends Activity {
         }
     }
 
-    /** Also the reset button: ends any session and restores the screen. */
+    /** Also the reset button: ends any session, restores the screen and refresh rate. */
     private void connect() {
         if (!ready()) return;
         stopTick();
         cancelNotice();
-        run("rm -f " + StretchService.PID + "\nwm size reset && echo OK\nwm size",
+        run("rm -f " + StretchService.PID + "\nwm size reset && echo OK\nwm size\n" + StretchService.RESTORE,
                 out -> {
                     boolean ok = out.startsWith("OK");
                     show(ok ? "\u25CF Ready, screen is normal\n" + out.substring(3).trim()
@@ -309,7 +523,7 @@ public class MainActivity extends Activity {
         String cmd = "rm -f " + log + "\n"
                 + "CLASSPATH='" + getApplicationInfo().sourceDir + "' setsid app_process /system/bin "
                 + StretchService.class.getName() + " " + ratio + " " + stretch.isChecked()
-                + " '" + game + "' >" + log + " 2>&1 </dev/null &\n"
+                + " '" + game + "' " + hz + " >" + log + " 2>&1 </dev/null &\n"
                 + "i=0\n"
                 + "while [ $i -lt 15 ] && ! grep -q '^RESULT:' " + log + " 2>/dev/null; do sleep 1; i=$((i+1)); done\n"
                 + "cat " + log;
@@ -329,7 +543,7 @@ public class MainActivity extends Activity {
 
     private void run(String cmd, Consumer<String> done) {
         int id = ++request;
-        show("Working...", ACCENT);
+        show("Working...", CYAN);
         main.postDelayed(() -> {
             if (id == request && answered != id) show("No answer from Shizuku after 20 s. Restart Shizuku.", RED);
         }, 20000);

@@ -17,7 +17,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * v0.8 (touch relay). Args: ratio  fill(true/false)  game(package or empty)
+ * v0.9. Args: ratio  fill(true/false)  game(package or empty)  hz(0 = leave refresh rate alone)
  *
  * fill=false: only "wm size". Black bars, but touch lines up (this is v0.3).
  * fill=true : wm size + SurfaceControl projection to stretch the picture.
@@ -31,6 +31,9 @@ public class StretchService {
     static final String PID = "/data/local/tmp/pocostretch.pid";
     static final String LOG = "/data/local/tmp/pocostretch.log";
     static final long TEST_MS = 10000;
+    static final String HZF = "/data/local/tmp/pocostretch.hz";
+    /** Shell snippet that puts the refresh-rate settings back (safe to run any time). */
+    static final String RESTORE = "[ -f " + HZF + " ] && sh " + HZF + "; rm -f " + HZF;
 
     private final String me = String.valueOf(android.os.Process.myPid());
     private volatile boolean panic = false;
@@ -46,17 +49,18 @@ public class StretchService {
             Looper.prepareMainLooper();
             s.run(Double.parseDouble(args[0]),
                     args.length > 1 && args[1].equals("true"),
-                    args.length > 2 ? args[2] : "");
+                    args.length > 2 ? args[2] : "",
+                    args.length > 3 ? Integer.parseInt(args[3]) : 0);
         } catch (Throwable e) {
             e.printStackTrace();
-            sh("rm -f " + PID + "; wm size reset");
+            sh("rm -f " + PID + "; wm size reset; " + RESTORE);
             say("Failed, screen reset: " + e);
         }
         s.stopKeys();
         System.exit(0);
     }
 
-    private void run(double ratio, boolean fillOn, String game) {
+    private void run(double ratio, boolean fillOn, String game, int hz) {
         fill = fillOn;
         Matcher m = Pattern.compile("Physical size: (\\d+)x(\\d+)").matcher(sh("wm size"));
         if (!m.find()) { say("Could not read screen size"); return; }
@@ -76,10 +80,11 @@ public class StretchService {
 
         // Watchdog: resets if this helper dies for any reason
         sh("setsid sh -c 'while [ -d /proc/" + me + " ]; do sleep 2; done; "
-                + "[ \"$(cat " + PID + " 2>/dev/null)\" = " + me + " ] && wm size reset; "
-                + "rm -f " + PID + "' >/dev/null 2>&1 &");
+                + "if [ \"$(cat " + PID + " 2>/dev/null)\" = " + me + " ]; then "
+                + "wm size reset; " + RESTORE + "; rm -f " + PID + "; fi' >/dev/null 2>&1 &");
 
         startKeys();
+        if (hz > 0) setRefresh(hz);
         sh("wm size " + physW + "x" + logicalH);
 
         if (fill && !applyProjection(logicalH)) {
@@ -98,7 +103,8 @@ public class StretchService {
 
         say("Applied " + String.format("%.2f", ratio) + ":1 "
                 + (fill ? "FILL + touch relay ON " : "with black bars ")
-                + "(" + physW + "x" + logicalH + ")");
+                + "(" + physW + "x" + logicalH + ")"
+                + (hz > 0 ? " | " + hz + " Hz locked" : ""));
         watch(logicalH, game);
     }
 
@@ -147,7 +153,7 @@ public class StretchService {
         ended = true;
         stopRelay();
         if (fill) resetProjection();
-        sh("rm -f " + PID + "; wm size reset");
+        sh("rm -f " + PID + "; wm size reset; " + RESTORE);
     }
 
     // ---- Touch relay: grab the real touchscreen, re-send touches mapped to the stretched picture ----
@@ -243,6 +249,8 @@ public class StretchService {
     }
 
     private void relayLoop(int logicalH) {
+        try { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY); }
+        catch (Throwable ignored) { }
         final int MAX = 10;
         int sz = android.os.Process.is64Bit() ? 24 : 16;
         byte[] buf = new byte[sz];
@@ -344,6 +352,25 @@ public class StretchService {
     }
 
     // ---- Volume Down x3 = reset now (works even when touch is broken) ----
+
+    /** Locks the refresh rate. The old values are saved first so they can be put back. */
+    private void setRefresh(int hz) {
+        String[] keys = {"min_refresh_rate", "peak_refresh_rate", "user_refresh_rate"};
+        if (!new java.io.File(HZF).exists()) {
+            StringBuilder undo = new StringBuilder();
+            for (String k : keys) {
+                String v = sh("settings get system " + k).trim();
+                undo.append(v.isEmpty() || v.equals("null")
+                        ? "settings delete system " + k
+                        : "settings put system " + k + " " + v).append("\n");
+            }
+            try (java.io.FileWriter w = new java.io.FileWriter(HZF)) { w.write(undo.toString()); }
+            catch (Exception e) { return; }
+        }
+        sh("settings put system min_refresh_rate " + hz + ".0; "
+                + "settings put system peak_refresh_rate " + hz + ".0; "
+                + "settings put system user_refresh_rate " + hz);
+    }
 
     private void startKeys() {
         Thread t = new Thread(() -> {
