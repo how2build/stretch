@@ -41,7 +41,7 @@ public class MainActivity extends Activity {
     private final Button[] presets = new Button[RATIOS.length];
     private SharedPreferences saved;
     private TextView status, ratioText;
-    private CheckBox stretch;
+    private CheckBox stretch, allow;
     private SeekBar slider;
     private double ratio;
     static final int NOTIF = 7;
@@ -99,12 +99,19 @@ public class MainActivity extends Activity {
         });
         shape.addView(slider);
         stretch = new CheckBox(this);
-        stretch.setText("Fill black bars (test only: touch will NOT line up)");
+        stretch.setText("Fill black bars (stretch + touch relay, experimental)");
         stretch.setTextColor(Color.WHITE);
         stretch.setButtonTintList(ColorStateList.valueOf(ACCENT));
         stretch.setChecked(saved.getBoolean("fill", false));
         stretch.setOnCheckedChangeListener((v, on) -> saved.edit().putBoolean("fill", on).apply());
         shape.addView(stretch);
+        allow = new CheckBox(this);
+        allow.setText("Allow Play with Fill (only after Test worked)");
+        allow.setTextColor(Color.WHITE);
+        allow.setButtonTintList(ColorStateList.valueOf(ACCENT));
+        allow.setChecked(saved.getBoolean("fillplay", false));
+        allow.setOnCheckedChangeListener((v, on) -> saved.edit().putBoolean("fillplay", on).apply());
+        shape.addView(allow);
 
         page.addView(button("PLAY CODM", ACCENT, () -> play(ratio)));
         page.addView(button("Test for 10 seconds", CARD, () -> start(ratio, "")));
@@ -151,7 +158,7 @@ public class MainActivity extends Activity {
                 .setContentIntent(tap)
                 .addAction(new Notification.Action.Builder(null, "Reset screen", tap).build())
                 .setOngoing(true).setAutoCancel(true);
-        if (test) b.setTimeoutAfter(15000);
+        if (test) b.setTimeoutAfter(30000);
         nm.notify(NOTIF, b.build());
     }
 
@@ -282,8 +289,8 @@ public class MainActivity extends Activity {
     }
 
     private void play(double ratio) {
-        if (stretch.isChecked()) {
-            show("Fill makes touch not line up, so it is only allowed in Test. Untick Fill to play.", RED);
+        if (stretch.isChecked() && !allow.isChecked()) {
+            show("Fill is Test only until you tick \"Allow Play with Fill\". Do a Test first.", RED);
             return;
         }
         for (String game : new String[]{"com.garena.game.codm", "com.activision.callofduty.shooter"}) {
@@ -311,7 +318,7 @@ public class MainActivity extends Activity {
                     out.contains("RESULT: Applied") ? GREEN : RED);
             if (out.contains("RESULT: Applied")) {
                 notice(game.isEmpty());
-                if (game.isEmpty()) countdown(10);
+                if (game.isEmpty()) countdown(stretch.isChecked() ? 20 : 10);
             }
             if (!game.isEmpty() && out.contains("RESULT: Applied")) {
                 Intent i = getPackageManager().getLaunchIntentForPackage(game);

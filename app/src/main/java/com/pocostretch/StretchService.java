@@ -3,6 +3,13 @@ package com.pocostretch;
 import android.graphics.Rect;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.SystemClock;
+import android.view.InputDevice;
+import android.view.InputEvent;
+import android.view.MotionEvent;
+import java.io.FileDescriptor;
+import java.io.FileInputStream;
+import java.util.ArrayList;
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
 import java.lang.reflect.Method;
@@ -10,7 +17,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * v0.7. Args: ratio  fill(true/false)  game(package or empty)
+ * v0.8 (touch relay). Args: ratio  fill(true/false)  game(package or empty)
  *
  * fill=false: only "wm size". Black bars, but touch lines up (this is v0.3).
  * fill=true : wm size + SurfaceControl projection to stretch the picture.
@@ -80,9 +87,17 @@ public class StretchService {
             say("Fill is not supported on this phone. Screen reset.");
             return;
         }
+        if (fill) {
+            String err = startRelay(logicalH);
+            if (err != null) {
+                end();
+                say("Touch relay failed: " + err + ". Screen reset.");
+                return;
+            }
+        }
 
         say("Applied " + String.format("%.2f", ratio) + ":1 "
-                + (fill ? "FILL (touch will not line up) " : "with black bars ")
+                + (fill ? "FILL + touch relay ON " : "with black bars ")
                 + "(" + physW + "x" + logicalH + ")");
         watch(logicalH, game);
     }
@@ -101,7 +116,7 @@ public class StretchService {
             }
             long now = System.currentTimeMillis();
             if (game.isEmpty()) {
-                if (now - start > TEST_MS) { end(); return; }
+                if (now - start > (fill ? 20000 : TEST_MS)) { end(); return; }
                 if (fill) applyProjection(logicalH);
             } else {
                 boolean inGame = sh("dumpsys window | grep mCurrentFocus").contains(game);
@@ -130,8 +145,202 @@ public class StretchService {
 
     private synchronized void cleanup() {
         ended = true;
+        stopRelay();
         if (fill) resetProjection();
         sh("rm -f " + PID + "; wm size reset");
+    }
+
+    // ---- Touch relay: grab the real touchscreen, re-send touches mapped to the stretched picture ----
+
+    private static final int EVIOCGRAB = 0x40044590;
+    private volatile boolean relayOn = false;
+    private volatile int curRot = 0;
+    private FileInputStream touchIn;
+    private FileDescriptor touchFd;
+    private int rawMaxX = 1, rawMaxY = 1;
+    private Object imObj;
+    private Method imInject;
+    private boolean inject3;
+
+    private static String why(Throwable e) {
+        Throwable c = e;
+        while (c.getCause() != null) c = c.getCause();
+        return c.toString();
+    }
+
+    private String findTouch() {
+        String out = sh("getevent -pl 2>&1");
+        for (int pass = 0; pass < 2; pass++) {
+            for (String blk : out.split("add device ")) {
+                if (!blk.contains("ABS_MT_POSITION_X")) continue;
+                if (pass == 0 && !blk.contains("INPUT_PROP_DIRECT")) continue;
+                Matcher d = Pattern.compile("(/dev/input/event\\d+)").matcher(blk);
+                Matcher x = Pattern.compile("ABS_MT_POSITION_X\\s*:.*?max (\\d+)").matcher(blk);
+                Matcher y = Pattern.compile("ABS_MT_POSITION_Y\\s*:.*?max (\\d+)").matcher(blk);
+                if (d.find() && x.find() && y.find()) {
+                    rawMaxX = Integer.parseInt(x.group(1));
+                    rawMaxY = Integer.parseInt(y.group(1));
+                    return d.group(1);
+                }
+            }
+        }
+        return null;
+    }
+
+    private boolean grab() throws Exception {
+        Object os = Class.forName("libcore.io.Libcore").getField("os").get(null);
+        for (Method m : os.getClass().getMethods()) {
+            if (!m.getName().equals("ioctlInt")) continue;
+            Class<?>[] p = m.getParameterTypes();
+            if (p.length == 3) {
+                Object ref = p[2].getConstructor(int.class).newInstance(1);
+                m.invoke(os, touchFd, EVIOCGRAB, ref);
+                return true;
+            } else if (p.length == 2) {
+                m.invoke(os, touchFd, EVIOCGRAB);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Returns null if the relay is running, otherwise the reason it could not start. */
+    private String startRelay(int logicalH) {
+        try {
+            String dev = findTouch();
+            if (dev == null) return "touchscreen device not found";
+
+            Class<?> c;
+            try { c = Class.forName("android.hardware.input.InputManagerGlobal"); }
+            catch (ClassNotFoundException e) { c = Class.forName("android.hardware.input.InputManager"); }
+            imObj = c.getMethod("getInstance").invoke(null);
+            try {
+                imInject = c.getMethod("injectInputEvent", InputEvent.class, int.class);
+                inject3 = false;
+            } catch (NoSuchMethodException e) {
+                imInject = c.getMethod("injectInputEvent", InputEvent.class, int.class, int.class);
+                inject3 = true;
+            }
+
+            touchIn = new FileInputStream(dev);
+            touchFd = touchIn.getFD();
+            if (!grab()) { touchIn.close(); return "cannot grab touchscreen on this Android"; }
+            relayOn = true;
+            Thread t = new Thread(() -> relayLoop(logicalH));
+            t.setDaemon(true);
+            t.start();
+            return null;
+        } catch (Throwable e) {
+            try { if (touchIn != null) touchIn.close(); } catch (Throwable ignored) { }
+            return why(e);
+        }
+    }
+
+    /** Closing the file releases the grab, so touch is always given back. */
+    private void stopRelay() {
+        relayOn = false;
+        try { if (touchIn != null) touchIn.close(); } catch (Throwable ignored) { }
+    }
+
+    private void relayLoop(int logicalH) {
+        final int MAX = 10;
+        int sz = android.os.Process.is64Bit() ? 24 : 16;
+        byte[] buf = new byte[sz];
+        java.nio.ByteBuffer bb = java.nio.ByteBuffer.wrap(buf).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        boolean[] act = new boolean[MAX];
+        int[] rx = new int[MAX], ry = new int[MAX];
+        ArrayList<Integer> order = new ArrayList<>();
+        int slot = 0;
+        boolean moved = false;
+        long downTime = 0;
+        try {
+            while (relayOn) {
+                int got = 0;
+                while (got < sz) {
+                    int n = touchIn.read(buf, got, sz - got);
+                    if (n < 0) throw new java.io.IOException("touch device closed");
+                    got += n;
+                }
+                int type = bb.getShort(sz - 8) & 0xffff;
+                int code = bb.getShort(sz - 6) & 0xffff;
+                int val = bb.getInt(sz - 4);
+                if (type == 3) {
+                    if (code == 0x2f) slot = Math.max(0, Math.min(MAX - 1, val));
+                    else if (code == 0x39) act[slot] = val >= 0;
+                    else if (code == 0x35) { rx[slot] = val; moved = true; }
+                    else if (code == 0x36) { ry[slot] = val; moved = true; }
+                } else if (type == 0 && code == 0) {
+                    boolean changed = false;
+                    for (int i = order.size() - 1; i >= 0; i--) {
+                        if (!act[order.get(i)]) {
+                            sendTouch(order, rx, ry, i, 1, downTime, logicalH);
+                            order.remove(i);
+                            changed = true;
+                        }
+                    }
+                    for (int s = 0; s < MAX; s++) {
+                        if (act[s] && !order.contains(s)) {
+                            order.add(s);
+                            if (order.size() == 1) downTime = SystemClock.uptimeMillis();
+                            sendTouch(order, rx, ry, order.size() - 1, 0, downTime, logicalH);
+                            changed = true;
+                        }
+                    }
+                    if (!changed && moved && !order.isEmpty()) {
+                        sendTouch(order, rx, ry, 0, 2, downTime, logicalH);
+                    }
+                    moved = false;
+                }
+            }
+        } catch (Throwable e) {
+            if (relayOn) {
+                android.util.Log.e("PocoStretch", "relay stopped", e);
+                end();
+            }
+        }
+    }
+
+    /** kind: 0 = down, 1 = up, 2 = move. idx = index of the finger that changed. */
+    private void sendTouch(ArrayList<Integer> order, int[] rx, int[] ry, int idx, int kind,
+                           long downTime, int logicalH) throws Exception {
+        int n = order.size();
+        MotionEvent.PointerProperties[] pp = new MotionEvent.PointerProperties[n];
+        MotionEvent.PointerCoords[] pc = new MotionEvent.PointerCoords[n];
+        int rot = curRot;
+        double k = (double) logicalH / physH;
+        for (int i = 0; i < n; i++) {
+            int s = order.get(i);
+            pp[i] = new MotionEvent.PointerProperties();
+            pp[i].id = s;
+            pp[i].toolType = MotionEvent.TOOL_TYPE_FINGER;
+            // raw touch -> natural (portrait) screen pixels
+            double px = rx[s] * (double) physW / Math.max(1, rawMaxX);
+            double py = ry[s] * (double) physH / Math.max(1, rawMaxY);
+            // -> logical (what the game thinks the screen is), per rotation
+            double lx, ly;
+            switch (rot) {
+                case 1:  lx = py * k;           ly = physW - px;        break;
+                case 2:  lx = physW - px;       ly = (physH - py) * k;  break;
+                case 3:  lx = (physH - py) * k; ly = px;                break;
+                default: lx = px;               ly = py * k;
+            }
+            pc[i] = new MotionEvent.PointerCoords();
+            pc[i].x = (float) lx;
+            pc[i].y = (float) ly;
+            pc[i].pressure = 1f;
+            pc[i].size = 1f;
+        }
+        int action;
+        if (kind == 2) action = MotionEvent.ACTION_MOVE;
+        else if (kind == 0) action = n == 1 ? MotionEvent.ACTION_DOWN
+                : MotionEvent.ACTION_POINTER_DOWN | (idx << MotionEvent.ACTION_POINTER_INDEX_SHIFT);
+        else action = n == 1 ? MotionEvent.ACTION_UP
+                : MotionEvent.ACTION_POINTER_UP | (idx << MotionEvent.ACTION_POINTER_INDEX_SHIFT);
+        MotionEvent ev = MotionEvent.obtain(downTime, SystemClock.uptimeMillis(), action, n, pp, pc,
+                0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0);
+        if (inject3) imInject.invoke(imObj, ev, 0, -1);
+        else imInject.invoke(imObj, ev, 0);
+        ev.recycle();
     }
 
     // ---- Volume Down x3 = reset now (works even when touch is broken) ----
@@ -181,6 +390,7 @@ public class StretchService {
         if (ended) return false;
         try {
             int rot = rotation();
+            curRot = rot;
             boolean land = rot % 2 == 1;
             Rect from, to;
             if (land) {
