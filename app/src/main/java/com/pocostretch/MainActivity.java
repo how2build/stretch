@@ -221,22 +221,6 @@ public class MainActivity extends Activity {
         pingCard.addView(pingText);
         pingCard.addView(button("Check ping", CHIP, this::ping));
 
-        // ---- aim tips ----
-        LinearLayout aimCard = card(page, "AIM HELP");
-        TextView tips = text(
-                "These are CODM's own settings, nothing is changed for you:\n\n"
-                + "\u2022 Lower sensitivity first, then raise it a little at a time. Change one thing per match.\n"
-                + "\u2022 Keep ADS sensitivity lower than hip-fire.\n"
-                + "\u2022 Try Gyroscope for ADS only, start low.\n"
-                + "\u2022 Use a left + right fire button layout.\n"
-                + "\u2022 Turn on the game's own Aim Assist option if your version has it.\n"
-                + "\u2022 Warm up 5 minutes in the Firing Range.\n\n"
-                + "Menu names change between versions: look under Settings \u2192 Controls.", 13, DIM);
-        tips.setVisibility(View.GONE);
-        aimCard.addView(button("Show / hide tips", CHIP, () ->
-                tips.setVisibility(tips.getVisibility() == View.GONE ? View.VISIBLE : View.GONE)));
-        aimCard.addView(tips);
-
         // ---- actions ----
         page.addView(bigButton("PLAY CODM", () -> play(ratio)), matchWrap(18, 66));
         page.addView(button("Test  (resets by itself)", CHIP, () -> start(ratio, "")));

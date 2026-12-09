@@ -452,16 +452,20 @@ public class StretchService {
     private void relayLoop(int logicalH) {
         try { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY); }
         catch (Throwable ignored) { }
-        final int MAX = 10;
+        final int MAX = 32;                       // Android allows pointer ids 0..31
         int sz = android.os.Process.is64Bit() ? 24 : 16;
         byte[] buf = new byte[sz];
         java.nio.ByteBuffer bb = java.nio.ByteBuffer.wrap(buf).order(java.nio.ByteOrder.LITTLE_ENDIAN);
-        boolean[] act = new boolean[MAX];
+        boolean[] act = new boolean[MAX];          // slot currently has a finger
+        boolean[] gone = new boolean[MAX];         // a lift was seen in this scan
+        boolean[] restart = new boolean[MAX];      // new finger took over the slot inside one scan
+        boolean[] ignored = new boolean[MAX];      // contacts the mistouch guard rejected
         int[] rx = new int[MAX], ry = new int[MAX], major = new int[MAX];
-        boolean[] ignored = new boolean[MAX];   // contacts the mistouch guard rejected
+        int[] tid = new int[MAX], bigFrames = new int[MAX], sentX = new int[MAX], sentY = new int[MAX];
+        long[] born = new long[MAX];
+        java.util.Arrays.fill(tid, -1);
         ArrayList<Integer> order = new ArrayList<>();
         int slot = 0;
-        boolean moved = false;
         long downTime = 0;
         try {
             while (relayOn) {
@@ -475,29 +479,53 @@ public class StretchService {
                 int code = bb.getShort(sz - 6) & 0xffff;
                 int val = bb.getInt(sz - 4);
                 if (type == 3) {
-                    if (code == 0x2f) slot = Math.max(0, Math.min(MAX - 1, val));
-                    else if (code == 0x39) act[slot] = val >= 0;
-                    else if (code == 0x35) { rx[slot] = val; moved = true; }
-                    else if (code == 0x36) { ry[slot] = val; moved = true; }
+                    if (code == 0x2f) {
+                        slot = Math.max(0, Math.min(MAX - 1, val));
+                    } else if (code == 0x39) {
+                        if (val < 0) {
+                            if (act[slot]) gone[slot] = true;
+                            act[slot] = false;
+                        } else {
+                            // A lift and a new tap can arrive merged in the same slot inside one scan
+                            // (left/right fast taps). That is a NEW finger, not the old one sliding.
+                            if (gone[slot] || (act[slot] && tid[slot] >= 0 && tid[slot] != val)) restart[slot] = true;
+                            act[slot] = true;
+                        }
+                        tid[slot] = val;
+                    } else if (code == 0x35) rx[slot] = val;
+                    else if (code == 0x36) ry[slot] = val;
                     else if (code == 0x30) major[slot] = val;      // contact size
                 } else if (type == 0 && code == 0) {
-                    boolean changed = false;
+                    long now = SystemClock.uptimeMillis();
                     for (int s = 0; s < MAX; s++) {
-                        if (!act[s]) { ignored[s] = false; major[s] = 0; continue; }
-                        // palm guard: a contact that is much bigger than a fingertip is dropped
-                        if (palmGuard && rawMaxMajor > 0 && major[s] > rawMaxMajor * 0.65) ignored[s] = true;
+                        if (restart[s]) ignored[s] = false;        // a new finger is judged from scratch
+                        if (!act[s]) { ignored[s] = false; major[s] = 0; bigFrames[s] = 0; continue; }
+                        if (palmGuard && rawMaxMajor > 0) {
+                            // Palm guard: a big contact is rejected when it lands, or during the first
+                            // 150 ms if it stays big. A finger that is already held is never cut off,
+                            // even if you press harder.
+                            boolean big = major[s] > rawMaxMajor * 0.75;
+                            bigFrames[s] = big ? bigFrames[s] + 1 : 0;
+                            boolean isNew = restart[s] || !order.contains(s);
+                            if (big && (isNew || (bigFrames[s] >= 2 && now - born[s] < 150))) ignored[s] = true;
+                        }
                     }
                     // ghost guard: a human cannot land 4+ fingers in the very same instant
                     int fresh = 0;
-                    for (int s = 0; s < MAX; s++) if (act[s] && !ignored[s] && !order.contains(s)) fresh++;
+                    for (int s = 0; s < MAX; s++) {
+                        if (act[s] && !ignored[s] && (restart[s] || !order.contains(s))) fresh++;
+                    }
                     boolean burst = ghostGuard && fresh >= 4;
+
+                    // 1) lifts first (also fingers that were replaced inside this scan)
                     for (int i = order.size() - 1; i >= 0; i--) {
-                        if (!act[order.get(i)] || ignored[order.get(i)]) {
-                            sendTouch(order, rx, ry, i, 1, downTime, logicalH);
+                        int s = order.get(i);
+                        if (!act[s] || ignored[s] || restart[s]) {
+                            emit(order, rx, ry, sentX, sentY, i, 1, downTime, logicalH);
                             order.remove(i);
-                            changed = true;
                         }
                     }
+                    // 2) new fingers
                     for (int s = 0; s < MAX; s++) {
                         if (act[s] && !ignored[s] && !order.contains(s)) {
                             // ghost guard: simultaneous burst, or more fingers than your limit
@@ -506,15 +534,19 @@ public class StretchService {
                             // starts inside and slides toward the edge keeps working
                             if (edgePx > 0 && curRot % 2 == 1 && inEdge(ry[s])) { ignored[s] = true; continue; }
                             order.add(s);
-                            if (order.size() == 1) downTime = SystemClock.uptimeMillis();
-                            sendTouch(order, rx, ry, order.size() - 1, 0, downTime, logicalH);
-                            changed = true;
+                            born[s] = now;
+                            if (order.size() == 1) downTime = now;
+                            emit(order, rx, ry, sentX, sentY, order.size() - 1, 0, downTime, logicalH);
                         }
                     }
-                    if (!changed && moved && !order.isEmpty()) {
-                        sendTouch(order, rx, ry, 0, 2, downTime, logicalH);
+                    // 3) moves: only if some finger is not where the game last saw it
+                    boolean dirty = false;
+                    for (int s : order) {
+                        if (rx[s] != sentX[s] || ry[s] != sentY[s]) { dirty = true; break; }
                     }
-                    moved = false;
+                    if (dirty) emit(order, rx, ry, sentX, sentY, 0, 2, downTime, logicalH);
+
+                    for (int s = 0; s < MAX; s++) { gone[s] = false; restart[s] = false; }
                 }
             }
         } catch (Throwable e) {
@@ -523,6 +555,13 @@ public class StretchService {
                 end();
             }
         }
+    }
+
+    /** Sends one touch event, and remembers where every finger was when the game last saw it. */
+    private void emit(ArrayList<Integer> order, int[] rx, int[] ry, int[] sentX, int[] sentY,
+                      int idx, int kind, long downTime, int logicalH) throws Exception {
+        sendTouch(order, rx, ry, idx, kind, downTime, logicalH);
+        for (int s : order) { sentX[s] = rx[s]; sentY[s] = ry[s]; }
     }
 
     /** True if this raw Y is within the edge strip at either short end of a landscape screen. */
